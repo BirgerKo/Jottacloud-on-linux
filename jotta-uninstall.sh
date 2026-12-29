@@ -18,7 +18,6 @@
 set -euo pipefail
 
 readonly PROGNAME="jotta-uninstall"
-readonly REPO_HOST="https://repo.jotta.cloud"
 
 ASSUME_YES=0
 DRY_RUN=0

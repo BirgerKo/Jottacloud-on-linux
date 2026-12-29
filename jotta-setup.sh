@@ -518,7 +518,7 @@ enable_boot_start() {
 }
 
 enable_shell_completion() {
-  local shell rcfile completion_dir
+  local shell rcfile
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
     bash) rcfile="$USER_HOME/.bashrc" ;;
