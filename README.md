@@ -38,10 +38,10 @@ The Jottacloud RPM repository works on openSUSE with zypper. The script:
 
 openSUSE Leap ≥ 15.6 and Tumbleweed ship rpm versions that can verify the
 repo's ed25519-signed key (SUSE backported the support; plain EL8 rpm cannot).
-For expired-key errors run `./jotta-setup.sh --refresh-key`, which purges old
-Jotta keys from the rpm DB, imports the current one, and re-verifies the repo.
+For expired-key errors run menu option **9** (or `--refresh-key`), which purges
+old Jotta keys from the rpm DB, imports the current one, and re-verifies the repo.
 
-## Setup usage
+## Quick start
 
 ```bash
 chmod +x jotta-setup.sh
@@ -50,48 +50,184 @@ chmod +x jotta-setup.sh
 ./jotta-setup.sh --status   # status, logs, sync activity
 ```
 
-Non-interactive:
+## Interactive menu reference (`./jotta-setup.sh`)
 
-```bash
-./jotta-setup.sh --install -y
-./jotta-setup.sh --sync ~/Jottacloud -y
-./jotta-setup.sh --backup /home/user/Documents -y
-./jotta-setup.sh --linger -y          # start jottad at boot (systemd linger)
-./jotta-setup.sh --fix-perms /data -y # fix jottad group access to a folder
-./jotta-setup.sh --refresh-key        # fix expired GPG key errors
-./jotta-setup.sh --dry-run --full     # print commands without executing
-JOTTA_AUR_HELPER=paru ./jotta-setup.sh --install   # force a specific AUR helper
+Running the script with no arguments opens this menu:
+
+```
+  1) Full setup (install → login → folder)
+  2) Install / update the CLI
+  3) Log in / register device
+  4) Set up the sync folder
+  5) Add a backup folder
+  6) Enable start-at-boot
+  7) Fix folder permissions for jottad
+  8) Status & logs
+  9) Refresh repository GPG key
+  u) Uninstall
+  0) Exit
 ```
 
-### How the daemon is started
+### 1) Full setup
 
-`jottad` runs in a systemd **user** slice. The script resolves `run_jottad`
-to an absolute path and, when elevated, drops privileges with
+The complete journey in one go — recommended for first-time users. Runs, in
+order: **option 2** (install), daemon start, **option 6** (boot start),
+shell completion, **option 3** (login), then asks whether you want a
+**sync folder** or a **backup folder** (options 4/5) and finishes with a
+status summary. Any prompt can be pre-answered with `-y`.
+
+Equivalent flag: `--full`
+
+### 2) Install / update the CLI
+
+Installs `jotta-cli` from the official Jottacloud repository for your
+detected distro family (deb / rpm / suse / AUR / guided binary fallback).
+If `jotta-cli` is already installed, offers a package **upgrade** instead.
+Creates the repo config and imports the GPG key; safe to re-run.
+
+Equivalent flag: `--install`
+
+### 3) Log in / register device
+
+Authenticates this machine with Jottacloud. Walks you through the three
+documented steps: accept the terms, paste a **Personal Login Token**
+(generated at <https://www.jottacloud.com/web/secure> — the script offers to
+open it in your browser), and choose a device name (defaults to your
+hostname). Nothing is backed up until this is done.
+
+Equivalent flag: `--login`
+
+### 4) Set up the sync folder
+
+Creates a two-way synced folder — anything you drop into it uploads to
+Jottacloud, and anything added on the web/other devices downloads here.
+Asks for the folder location (default `~/Jottacloud` or Desktop), runs
+`jotta-cli sync setup --root <folder>` and `sync start`, and optionally adds
+a file-manager bookmark. Refuses to continue into a non-empty folder without
+explicit confirmation, and prints the safety rules (never move/delete the
+folder manually — only via `jotta-cli sync move`).
+
+Equivalent flag: `--sync ROOT`
+
+### 5) Add a backup folder
+
+One-way continuous backup of an existing folder (`jotta-cli add`). Unlike
+sync, the cloud copy is a backup (with versioning/trash), not a mirror —
+deleting a local file does not delete it from the cloud. If `jottad` cannot
+read the folder, offers the permissions fix (**option 7**) automatically.
+
+Equivalent flag: `--backup DIR`
+
+### 6) Enable start-at-boot
+
+`jottad` runs in a systemd **user** slice, which normally starts when you log
+in. This enables *lingering* (`loginctl enable-linger <user>`) so the daemon
+starts at **boot** without anyone logging in — for servers, NAS boxes, or
+headless machines.
+
+Equivalent flag: `--linger`
+
+### 7) Fix folder permissions for jottad
+
+On deb/rpm installs the `jottad` daemon runs as its own user/group, which
+often can't read your files. This adds you to the `jottad` group, sets group
+ownership on the chosen folder, and applies the recommended group
+read/traverse permissions — then reminds you to log out/in for group
+membership to take effect.
+
+Equivalent flag: `--fix-perms DIR`
+
+### 8) Status & logs
+
+Shows `jotta-cli status` (current activity, sync state), the log file
+location, and the last 20 sync-log entries. Read-only; safe anytime.
+
+Equivalent flag: `--status`
+
+### 9) Refresh repository GPG key
+
+Fixes the recurring "key expired / signature error" problem after Jottacloud
+rotates their signing key: re-downloads the current key and re-verifies the
+repository (on deb: refreshes keyring + `apt-get update`; on rpm: purge and
+re-import; on SUSE: purge rpm key, stream-import the new one, then
+`zypper refresh`).
+
+Equivalent flag: `--refresh-key`
+
+### u) Uninstall
+
+Removes the package and (after asking) the repository config. **Lightweight
+version** — for the complete reverse (linger disable, shell completion,
+bookmarks, guarded sync-folder deletion) use `jotta-uninstall.sh` instead.
+
+Equivalent flag: `--uninstall`
+
+### 0) Exit
+
+Leaves the menu without doing anything.
+
+## Command-line mode
+
+Every menu choice also has a flag, for scripting and headless use:
+
+```bash
+./jotta-setup.sh --full          # option 1
+./jotta-setup.sh --install -y    # option 2, accept defaults
+./jotta-setup.sh --login         # option 3
+./jotta-setup.sh --sync ~/Jottacloud -y        # option 4
+./jotta-setup.sh --backup /data/Documents -y   # option 5
+./jotta-setup.sh --linger        # option 6
+./jotta-setup.sh --fix-perms /data -y          # option 7
+./jotta-setup.sh --status        # option 8
+./jotta-setup.sh --refresh-key   # option 9
+./jotta-setup.sh --uninstall     # option u
+./jotta-setup.sh --dry-run --full   # preview: print commands, change nothing
+./jotta-setup.sh -h              # help
+```
+
+Environment override for Arch users:
+
+```bash
+JOTTA_AUR_HELPER=paru ./jotta-setup.sh --install
+```
+
+## Uninstall reference (`./jotta-uninstall.sh`)
+
+The uninstall script is step-by-step interactive; every step asks before
+acting. Steps that need the CLI run **before** the package is removed:
+
+1. **Stop sync and the daemon** — `jotta-cli sync stop` + `systemctl --user stop jottad`
+2. **Reset sync config** (optional) — `jotta-cli sync reset`; clears the local
+   sync bookkeeping. Keeps all files, local and cloud.
+3. **Disable lingering** — and *verifies* the result instead of assuming success.
+4. **Log out** (optional, `--logout`) — `jotta-cli logout`; resets this
+   device's credentials. Cloud data untouched.
+5. **Remove shell completion lines** from your rc file, with a `.bak` backup.
+6. **Remove the file-manager bookmark.**
+7. **Remove the package** (apt/dnf/yum/zypper/AUR helper).
+8. **Remove repo config and GPG keys** (asked separately — you can keep the
+   package but drop the repo, or vice versa).
+9. **Delete the local sync folder** (optional, `--sync-root PATH
+   --remove-sync`) — the only destructive step: requires the flag **and** a
+   typed `yes` that cannot be bypassed by `-y` or piped input.
+
+```bash
+./jotta-uninstall.sh --dry-run -y          # preview everything, change nothing
+./jotta-uninstall.sh --logout -y           # also reset credentials
+./jotta-uninstall.sh --sync-root ~/Jottacloud --remove-sync
+                                           # request folder deletion (typed 'yes' still required)
+```
+
+**Never touches**: cloud data, backed-up files.
+
+## How the daemon is started
+
+`jottad` runs in a systemd **user** slice. The setup script resolves
+`run_jottad` to an absolute path and, when elevated, drops privileges with
 `runuser -u <user> -- env XDG_RUNTIME_DIR=/run/user/<uid> ...`
 (falls back to `sudo -u`), so the user's session manager/D-Bus is reachable.
 Boot-time start uses `loginctl enable-linger <user>`.
 No `su -` login shells are used.
-
-## Uninstall usage
-
-```bash
-chmod +x jotta-uninstall.sh
-./jotta-uninstall.sh --dry-run -y    # preview everything first
-./jotta-uninstall.sh                # interactive, each step confirmed
-./jotta-uninstall.sh --logout -y     # also reset credentials
-./jotta-uninstall.sh --sync-root ~/Jottacloud --remove-sync
-                                     # request local sync-folder deletion
-                                     # (a typed 'yes' is STILL required)
-```
-
-Reverses, in safe order: sync stop → sync-config reset (while the CLI still
-exists) → linger disable (verified, not assumed) → logout → shell completion
-lines (with `.bak` backup) → file-manager bookmark → package removal →
-repo config + GPG keys → optional local sync-folder deletion.
-
-**Never touches**: cloud data, backed-up files. The local sync folder is only
-deleted with `--sync-root PATH` plus a typed `yes` that cannot be bypassed by
-`-y` or piped input.
 
 ## Documentation references
 
