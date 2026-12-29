@@ -1,4 +1,4 @@
-# Jolla-CLI-Linux — universal Jottacloud CLI setup tools
+# Jotta-CLI-Linux — universal Jottacloud CLI setup tools
 
 Two single-file Bash tools that install the Jottacloud command-line client
 (`jotta-cli` / `jottad`) on any Linux distro, guide the user through login and
