@@ -191,23 +191,66 @@ refresh_deb_key() {
 }
 
 # ---------------------------------------------------------------------------
-# Install: rpm-based (RHEL, Fedora, CentOS, Alma, Rocky)
-# Per: Jottacloud CLI for Linux - RPM packages
+# Shared RPM repo + key management (dnf/yum and zypper)
+# The same ed25519 key (jotta.gpg) signs both packages and repomd.xml.
+# jotta.gpg is binary; rpm --import needs ASCII armor, so we convert via GPG.
 # ---------------------------------------------------------------------------
+
+# Remove all Jotta GPG keys from the rpm database.
+purge_rpm_keys() {
+  local oldkeys=() k
+  while IFS= read -r k; do
+    [[ -n "$k" ]] && oldkeys+=("$k")
+  done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | grep -i jotta)
+  for k in "${oldkeys[@]}"; do
+    priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
+  done
+}
+
+# Download the binary signing key, convert to ASCII armor via GPG, and import
+# into the rpm database. Uses a mktemp file (0600, no symlink/race window)
+# because rpm --import cannot read from stdin on openSUSE/SUSE.
+import_rpm_key() {
+  require_cmd curl
+  require_cmd gpg
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
+      "$REPO_GPG" "${SUDO:-sudo}"
+    return 0
+  fi
+  curl -fsSL "$REPO_GPG" | gpg --import
+  local keyfile
+  keyfile="$(mktemp)"
+  gpg --export --armor > "$keyfile"
+  priv rpm --import "$keyfile"
+  rm -f "$keyfile"
+}
+
+# Generate the .repo file content. Shared by dnf/yum and zypper.
+# gpgkey points to the URL so the package manager can re-fetch if needed;
+# the key is also pre-imported into the rpm DB via import_rpm_key().
 rpm_repo_file() {
   cat <<EOF
 [jotta-cli]
 name=Jottacloud CLI
 baseurl=$REPO_HOST/redhat
+enabled=1
 gpgcheck=1
+repo_gpgcheck=1
 gpgkey=$REPO_GPG
 EOF
 }
 
-write_rpm_repo() {
-  rpm_repo_file | priv tee /etc/yum.repos.d/JottaCLI.repo >/dev/null
+# Write the .repo file to the correct location for the package manager.
+write_rpm_repo() { # write_rpm_repo <dir>
+  local dir="$1"
+  priv mkdir -p "$dir"
+  rpm_repo_file | priv tee "$dir/jotta-cli.repo" >/dev/null
 }
 
+# ---------------------------------------------------------------------------
+# Install: rpm-based (RHEL, Fedora, CentOS, Alma, Rocky)
+# ---------------------------------------------------------------------------
 rpm_installer() {
   if command -v dnf >/dev/null 2>&1; then echo "dnf"; else echo "yum"; fi
 }
@@ -216,63 +259,37 @@ install_rpm() {
   local pkgmgr
   pkgmgr="$(rpm_installer)"
   log "Installing jotta-cli from the official Jottacloud rpm repository ($pkgmgr)"
-  log "Writing /etc/yum.repos.d/JottaCLI.repo"
-  write_rpm_repo
+  log "Importing the repository signing key into rpm"
+  import_rpm_key
+  log "Writing /etc/yum.repos.d/jotta-cli.repo"
+  write_rpm_repo /etc/yum.repos.d
   log "Installing jotta-cli"
   priv "$pkgmgr" install -y jotta-cli
 }
 
 refresh_rpm_key() {
   log "Purging the old GPG key and importing the current one"
-  require_cmd gpg
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
-      "$REPO_GPG" "${SUDO:-sudo}"
+    printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta (find old keys)\n'
   else
-    curl -fsSL "$REPO_GPG" | gpg --import
-    local keyfile
-    keyfile="$(mktemp)"
-    gpg --export --armor > "$keyfile"
-    priv rpm --import "$keyfile"
-    rm -f "$keyfile"
+    purge_rpm_keys
   fi
+  import_rpm_key
 }
 
 # ---------------------------------------------------------------------------
 # Install: openSUSE / SUSE (zypper)
-# The Jottacloud RPM repo is compatible with zypper; on Tumbleweed/Leap the
-# documented steps translate to: import the key with rpm --import, add the
-# repo with zypper ar, then zypper install jotta-cli.
 # ---------------------------------------------------------------------------
 refresh_suse_key() {
   log "Refreshing the Jottacloud GPG key for rpm/zypper on openSUSE/SUSE"
-  require_cmd curl
-  require_cmd gpg
-  # 1) Re-import the current key into the rpm database (same mechanism the
-  #    documented RPM instructions use: purge old, import new).
   log "Removing any previously imported key, then importing the current one"
-  local oldkeys=() k
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta | awk (find old key)\n'
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
+    printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta (find old keys)\n'
   else
-    while IFS= read -r k; do
-      [[ -n "$k" ]] && oldkeys+=("$k")
-    done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | grep -i jotta)
-    for k in "${oldkeys[@]}"; do
-      priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
-    done
-    # jotta.gpg is binary; rpm --import requires ASCII armor and cannot read
-    # from stdin on openSUSE/SUSE. Convert via GPG to a mktemp file (0600
-    # permissions, no symlink/race window), then import.
-    curl -fsSL "$REPO_GPG" | gpg --import
-    local keyfile
-    keyfile="$(mktemp)"
-    gpg --export --armor > "$keyfile"
-    priv rpm --import "$keyfile"
-    rm -f "$keyfile"
+    purge_rpm_keys
   fi
-  # 2) Re-verify the repository against the new key.
+  import_rpm_key
+  # Re-verify the repository against the new key.
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m zypper lr jotta-cli (check repo exists)\n'
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli\n'
@@ -286,29 +303,18 @@ refresh_suse_key() {
 
 install_suse() {
   log "Installing jotta-cli on openSUSE/SUSE using the Jottacloud rpm repository"
-  require_cmd curl
-  require_cmd gpg
   log "Importing the repository signing key into rpm"
+  import_rpm_key
+  log "Writing /etc/zypp/repos.d/jotta-cli.repo"
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
+    printf '\033[1;36m[DRY-RUN]\033[0m mkdir -p /etc/zypp/repos.d && tee /etc/zypp/repos.d/jotta-cli.repo\n'
   else
-    # jotta.gpg is binary; rpm --import requires ASCII armor and cannot read
-    # from stdin on openSUSE/SUSE. Convert via GPG to a mktemp file (0600
-    # permissions, no symlink/race window), then import.
-    curl -fsSL "$REPO_GPG" | gpg --import
-    local keyfile
-    keyfile="$(mktemp)"
-    gpg --export --armor > "$keyfile"
-    priv rpm --import "$keyfile"
-    rm -f "$keyfile"
+    write_rpm_repo /etc/zypp/repos.d
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys ar -f %s/redhat jotta-cli\n' "$REPO_HOST"
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive refresh jotta-cli\n'
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive install jotta-cli\n'
   else
-    log "Adding the repository definition"
-    $SUDO zypper --non-interactive --gpg-auto-import-keys ar -f "$REPO_HOST/redhat" jotta-cli
     log "Refreshing repository metadata"
     $SUDO zypper --non-interactive refresh jotta-cli
     log "Installing jotta-cli"
@@ -656,8 +662,9 @@ uninstall_cli() {
   if confirm "Also remove the repository configuration?" ; then
     case "$PKGFAMILY" in
       deb)  priv rm -f /etc/apt/sources.list.d/jotta-cli.list /usr/share/keyrings/jotta.gpg ;;
-      rpm)  priv rm -f /etc/yum.repos.d/JottaCLI.repo ;;
-      suse) $SUDO zypper --non-interactive removerepo jotta-cli || true ;;
+      rpm)  priv rm -f /etc/yum.repos.d/jotta-cli.repo /etc/yum.repos.d/JottaCLI.repo ;;
+      suse) $SUDO zypper --non-interactive removerepo jotta-cli || true
+            priv rm -f /etc/zypp/repos.d/jotta-cli.repo ;;
     esac
   fi
   cat <<'EOF'
