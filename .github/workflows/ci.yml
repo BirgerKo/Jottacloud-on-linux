@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  shell:
+    name: Shell script checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check (bash -n)
+        run: |
+          fail=0
+          for script in jotta-setup.sh jotta-uninstall.sh; do
+            if [[ ! -f "$script" ]]; then
+              echo "::error::Missing file: $script"
+              fail=1
+              continue
+            fi
+            if bash -n "$script"; then
+              echo "OK: $script passes bash -n"
+            else
+              echo "::error::$script has syntax errors"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Executable bit check
+        run: |
+          fail=0
+          for script in jotta-setup.sh jotta-uninstall.sh; do
+            if [[ -x "$script" ]]; then
+              echo "OK: $script is executable"
+            else
+              echo "::error::$script is not executable (missing +x)"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Dry-run smoke test (setup, no changes made)
+        run: |
+          ./jotta-setup.sh --help >/dev/null
+          ./jotta-uninstall.sh --help >/dev/null
+          ./jotta-setup.sh --dry-run --install -y </dev/null >/dev/null
+          echo "OK: dry-run modes exit cleanly"
+
+      - name: ShellCheck (non-blocking)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck >/dev/null
+          shellcheck jotta-setup.sh jotta-uninstall.sh || {
+            echo "::warning::ShellCheck reported issues (advisory only, does not fail CI)"
+          }
