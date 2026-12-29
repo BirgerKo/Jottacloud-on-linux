@@ -226,11 +226,15 @@ refresh_rpm_key() {
   log "Purging the old GPG key and importing the current one"
   require_cmd gpg
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor | %s rpm --import -\n' \
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
       "$REPO_GPG" "${SUDO:-sudo}"
   else
     curl -fsSL "$REPO_GPG" | gpg --import
-    gpg --export --armor | priv rpm --import -
+    local keyfile
+    keyfile="$(mktemp)"
+    gpg --export --armor > "$keyfile"
+    priv rpm --import "$keyfile"
+    rm -f "$keyfile"
   fi
 }
 
@@ -249,7 +253,7 @@ refresh_suse_key() {
   local oldkeys=() k
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta | awk (find old key)\n'
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | rpm --import -\n' "$REPO_GPG"
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
   else
     while IFS= read -r k; do
       [[ -n "$k" ]] && oldkeys+=("$k")
@@ -257,9 +261,13 @@ refresh_suse_key() {
     for k in "${oldkeys[@]}"; do
       priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
     done
-    # Import straight from the network into rpm; never touches disk, so
-    # there is no symlink/race window in a world-writable directory.
-    curl -fsSL "$REPO_GPG" | priv rpm --import -
+    # Download to a mktemp file (0600 permissions, no symlink/race window),
+    # then import. Piping to `rpm --import -` fails on openSUSE/SUSE rpm.
+    local keyfile
+    keyfile="$(mktemp)"
+    curl -fsSL "$REPO_GPG" -o "$keyfile"
+    priv rpm --import "$keyfile"
+    rm -f "$keyfile"
   fi
   # 2) Re-verify the repository against the new key.
   if [[ $DRY_RUN -eq 1 ]]; then
@@ -276,13 +284,17 @@ refresh_suse_key() {
 install_suse() {
   log "Installing jotta-cli on openSUSE/SUSE using the Jottacloud rpm repository"
   require_cmd curl
-  log "Importing the repository signing key into rpm (streamed, not written to disk)"
+  log "Importing the repository signing key into rpm"
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | rpm --import -\n' "$REPO_GPG"
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
   else
-    # Piped directly into rpm: no temp file in a world-writable directory,
-    # so no symlink/race window. Same pattern as refresh_rpm_key.
-    curl -fsSL "$REPO_GPG" | priv rpm --import -
+    # Download to a mktemp file (0600 permissions, no symlink/race window),
+    # then import. Piping to `rpm --import -` fails on openSUSE/SUSE rpm.
+    local keyfile
+    keyfile="$(mktemp)"
+    curl -fsSL "$REPO_GPG" -o "$keyfile"
+    priv rpm --import "$keyfile"
+    rm -f "$keyfile"
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys ar -f %s/redhat jotta-cli\n' "$REPO_HOST"
