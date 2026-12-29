@@ -21,23 +21,30 @@ Based on the official documentation:
 |---|---|---|
 | deb | Debian, Ubuntu + derivatives | Official apt repo (`repo.jotta.cloud/debian`) |
 | rpm | RHEL, Fedora, CentOS, Alma, Rocky | Official yum/dnf repo (`repo.jotta.cloud/redhat`) |
-| suse | **openSUSE Leap / Tumbleweed**, SLES | Same RPM repo via `zypper` (key converted to armor via GPG, imported via `rpm --import` from a temp file) |
+| suse | **openSUSE Leap / Tumbleweed**, SLES | Same RPM repo via `zypper` — unified `.repo` file + key import (shared with dnf/yum) |
 | arch | Arch Linux + derivatives | AUR package `jotta-cli` (yay/paru/trizen/pikaur, `JOTTA_AUR_HELPER` override) |
 | fallback | any other distro | guided pre-compiled binary install from the Jottacloud archive |
 
 Architectures: amd64, i386, arm64, armhf (kernel ≥ 2.6.23).
 
-### openSUSE note
+### RPM repository (dnf/yum and zypper)
 
-The Jottacloud RPM repository works on openSUSE with zypper. The script:
+Both dnf/yum and zypper use the same unified approach:
 
-1. downloads the signing key (`jotta.gpg`, binary ed25519), converts it to
-   ASCII armor via GPG, writes it to a `mktemp` file (0600 permissions, no
-   race window), then imports it: `rpm --import <tmpfile>`
+1. imports the signing key (`jotta.gpg`, binary ed25519) into the rpm
+   database — converts to ASCII armor via GPG, writes to a `mktemp` file
+   (0600 permissions, no race window), then `rpm --import <tmpfile>`
    (`rpm --import` requires armored input and cannot read from stdin on
    openSUSE/SUSE rpm — `import read failed(0)`)
-2. adds the repo: `sudo zypper ar -f https://repo.jotta.cloud/redhat jotta-cli`
-3. installs: `sudo zypper install jotta-cli`
+2. writes a `.repo` file with `gpgcheck=1`, `repo_gpgcheck=1`, and
+   `gpgkey=https://repo.jotta.cloud/jotta.gpg`:
+   - dnf/yum: `/etc/yum.repos.d/jotta-cli.repo`
+   - zypper: `/etc/zypp/repos.d/jotta-cli.repo`
+3. refreshes metadata and installs: `jotta-cli`
+
+The same ed25519 key (`DD0330E4...BBF96E71`) signs both the `.rpm` packages
+and the repo metadata (`repomd.xml`). The old RSA4096 key (`public.asc`,
+`E2CBEED2...9947F9F0F`) was rotated out on 2026-03-13.
 
 openSUSE Leap ≥ 15.6 and Tumbleweed ship rpm versions that can verify the
 repo's ed25519-signed key (SUSE backported the support; plain EL8 rpm cannot).
