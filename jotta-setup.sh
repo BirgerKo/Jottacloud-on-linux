@@ -300,9 +300,9 @@ refresh_suse_key() {
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m zypper lr jotta-cli (check repo exists)\n'
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli\n'
-  elif $SUDO zypper lr jotta-cli >/dev/null 2>&1; then
+  elif priv zypper lr jotta-cli >/dev/null 2>&1; then
     log "Refreshing repository metadata to re-verify signatures"
-    $SUDO zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli
+    priv zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli
   else
     warn "Repository 'jotta-cli' not defined; run '--install' to add it."
   fi
@@ -323,9 +323,9 @@ install_suse() {
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive install jotta-cli\n'
   else
     log "Refreshing repository metadata"
-    $SUDO zypper --non-interactive refresh jotta-cli
+    priv zypper --non-interactive refresh jotta-cli
     log "Installing jotta-cli"
-    $SUDO zypper --non-interactive install jotta-cli
+    priv zypper --non-interactive install jotta-cli
   fi
 }
 
@@ -405,7 +405,7 @@ install_cli() {
     case "$PKGFAMILY" in
       deb)   priv apt-get install --only-upgrade -y jotta-cli ;;
       rpm)   priv "$(rpm_installer)" update -y jotta-cli ;;
-      suse)  $SUDO zypper --non-interactive update jotta-cli ;;
+      suse)  priv zypper --non-interactive update jotta-cli ;;
       arch)  if detect_aur_helper; then
                run "$AUR_HELPER" -S --needed jotta-cli
              else
@@ -658,7 +658,7 @@ uninstall_cli() {
   case "$PKGFAMILY" in
     deb)  priv apt-get remove -y jotta-cli ;;
     rpm)  priv "$(rpm_installer)" remove -y jotta-cli ;;
-    suse) $SUDO zypper --non-interactive remove jotta-cli ;;
+    suse) priv zypper --non-interactive remove jotta-cli ;;
     arch) if detect_aur_helper; then
             run "$AUR_HELPER" -R jotta-cli
           else
@@ -670,7 +670,7 @@ uninstall_cli() {
     case "$PKGFAMILY" in
       deb)  priv rm -f /etc/apt/sources.list.d/jotta-cli.list /usr/share/keyrings/jotta.gpg ;;
       rpm)  priv rm -f /etc/yum.repos.d/jotta-cli.repo /etc/yum.repos.d/JottaCLI.repo ;;
-      suse) $SUDO zypper --non-interactive removerepo jotta-cli || true
+      suse) priv zypper --non-interactive removerepo jotta-cli || true
             priv rm -f /etc/zypp/repos.d/jotta-cli.repo ;;
     esac
   fi
