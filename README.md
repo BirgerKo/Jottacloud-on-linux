@@ -31,9 +31,10 @@ Architectures: amd64, i386, arm64, armhf (kernel ≥ 2.6.23).
 
 The Jottacloud RPM repository works on openSUSE with zypper. The script:
 
-1. downloads the signing key to a `mktemp` file (0600 permissions, no race
-   window), then imports it: `rpm --import <tmpfile>`
-   (piping to `rpm --import -` fails on openSUSE/SUSE rpm — `import read failed(0)`)
+1. downloads the ASCII-armored signing key (`public.asc`) to a `mktemp` file
+   (0600 permissions, no race window), then imports it: `rpm --import <tmpfile>`
+   (`rpm --import` requires armored input and cannot read from stdin on
+   openSUSE/SUSE rpm — `import read failed(0)`)
 2. adds the repo: `sudo zypper ar -f https://repo.jotta.cloud/redhat jotta-cli`
 3. installs: `sudo zypper install jotta-cli`
 
