@@ -29,6 +29,7 @@ ARCH=""          # amd64 | i386 | arm64 | armhf | unsupported
 PKGFAMILY=""     # deb | rpm | suse | arch | fallback
 OSPRETTY=""      # human-readable distro name
 INVOKING_USER="" # user that should own login/sync (may differ under sudo)
+USER_HOME=""     # invoking user's home directory (not /root under sudo)
 SUDO=""
 ASSUME_YES=0
 DRY_RUN=0
@@ -153,13 +154,18 @@ detect_priv() {
   user="${SUDO_USER:-${USER:-}}"
   [[ -n "$user" ]] || user="$(id -un)"
   INVOKING_USER="$user"
+  # Resolve the invoking user's home directory. Under sudo, $HOME is /root
+  # but files (sync folder, shell completion, GTK bookmarks) belong to the
+  # invoking user, not root.
+  USER_HOME="$(getent passwd "$INVOKING_USER" 2>/dev/null | cut -d: -f6)"
+  [[ -n "$USER_HOME" && -d "$USER_HOME" ]] || USER_HOME="$HOME"
 }
 
 show_environment() {
   log "Detected environment:"
   echo "    OS/arch   : $OSPRETTY ($ARCH)"
   echo "    Family    : $PKGFAMILY"
-  echo "    User      : $INVOKING_USER (euid=$EUID)"
+  echo "    User      : $INVOKING_USER (euid=$EUID, home=$USER_HOME)"
 }
 
 # ---------------------------------------------------------------------------
@@ -208,22 +214,29 @@ purge_rpm_keys() {
 }
 
 # Download the binary signing key, convert to ASCII armor via GPG, and import
-# into the rpm database. Uses a mktemp file (0600, no symlink/race window)
-# because rpm --import cannot read from stdin on openSUSE/SUSE.
+# Download the binary signing key, convert to ASCII armor, and import into
+# the rpm database. Uses an isolated temporary GNUPGHOME so the user's
+# personal keyring is never touched, and only the Jottacloud key is exported
+# (not every key in the user's keyring). The armor file is a mktemp file
+# (0600, no symlink/race window) because rpm --import cannot read from stdin
+# on openSUSE/SUSE.
 import_rpm_key() {
   require_cmd curl
   require_cmd gpg
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | GNUPGHOME=tmphome gpg --import && GNUPGHOME=tmphome gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
       "$REPO_GPG" "${SUDO:-sudo}"
     return 0
   fi
-  curl -fsSL "$REPO_GPG" | gpg --import
-  local keyfile
+  local tmphome keyfile
+  tmphome="$(mktemp -d)"
+  chmod 700 "$tmphome"
   keyfile="$(mktemp)"
-  gpg --export --armor > "$keyfile"
+  curl -fsSL "$REPO_GPG" | GNUPGHOME="$tmphome" gpg --batch --import
+  GNUPGHOME="$tmphome" gpg --batch --export --armor > "$keyfile"
   priv rpm --import "$keyfile"
   rm -f "$keyfile"
+  rm -rf "$tmphome"
 }
 
 # Generate the .repo file content. Shared by dnf/yum and zypper.
@@ -293,9 +306,9 @@ refresh_suse_key() {
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m zypper lr jotta-cli (check repo exists)\n'
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli\n'
-  elif $SUDO zypper lr jotta-cli >/dev/null 2>&1; then
+  elif priv zypper lr jotta-cli >/dev/null 2>&1; then
     log "Refreshing repository metadata to re-verify signatures"
-    $SUDO zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli
+    priv zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli
   else
     warn "Repository 'jotta-cli' not defined; run '--install' to add it."
   fi
@@ -316,9 +329,9 @@ install_suse() {
     printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive install jotta-cli\n'
   else
     log "Refreshing repository metadata"
-    $SUDO zypper --non-interactive refresh jotta-cli
+    priv zypper --non-interactive refresh jotta-cli
     log "Installing jotta-cli"
-    $SUDO zypper --non-interactive install jotta-cli
+    priv zypper --non-interactive install jotta-cli
   fi
 }
 
@@ -398,7 +411,7 @@ install_cli() {
     case "$PKGFAMILY" in
       deb)   priv apt-get install --only-upgrade -y jotta-cli ;;
       rpm)   priv "$(rpm_installer)" update -y jotta-cli ;;
-      suse)  $SUDO zypper --non-interactive update jotta-cli ;;
+      suse)  priv zypper --non-interactive update jotta-cli ;;
       arch)  if detect_aur_helper; then
                run "$AUR_HELPER" -S --needed jotta-cli
              else
@@ -508,9 +521,9 @@ enable_shell_completion() {
   local shell rcfile completion_dir
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
-    bash) rcfile="$HOME/.bashrc" ;;
-    zsh)  rcfile="$HOME/.zshrc" ;;
-    fish) rcfile="$HOME/.config/fish/config.fish" ;;
+    bash) rcfile="$USER_HOME/.bashrc" ;;
+    zsh)  rcfile="$USER_HOME/.zshrc" ;;
+    fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
     *)    warn "Shell completion not supported for shell: $shell"; return 0 ;;
   esac
   confirm "Install shell completion for $shell?" || return 0
@@ -545,12 +558,16 @@ do_login() {
 # ---------------------------------------------------------------------------
 default_sync_root() {
   local desktop
-  desktop="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
-  if [[ -n "${desktop}" && -d "${desktop}" ]]; then
-    echo "${desktop}/Jottacloud"
-  else
-    echo "$HOME/Jottacloud"
+  # xdg-user-dir returns root's dirs when run under sudo; only trust it
+  # when we are the invoking user ourselves.
+  if [[ "$(id -un)" == "$INVOKING_USER" ]]; then
+    desktop="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+    if [[ -n "${desktop}" && -d "${desktop}" ]]; then
+      echo "${desktop}/Jottacloud"
+      return
+    fi
   fi
+  echo "$USER_HOME/Jottacloud"
 }
 
 setup_sync_folder() {
@@ -625,7 +642,7 @@ fix_permissions() {
 
     IMPORTANT:
     * Log out and back in (or run 'newgrp jottad') for group membership to apply.
-    * Parent folders ($HOME, and each parent of the target) also need
+    * Parent folders ($USER_HOME, and each parent of the target) also need
       read+execute for the group.
     * Example (from the docs):
         find $folder -type d -exec chmod g+x {} \;
@@ -651,7 +668,7 @@ uninstall_cli() {
   case "$PKGFAMILY" in
     deb)  priv apt-get remove -y jotta-cli ;;
     rpm)  priv "$(rpm_installer)" remove -y jotta-cli ;;
-    suse) $SUDO zypper --non-interactive remove jotta-cli ;;
+    suse) priv zypper --non-interactive remove jotta-cli ;;
     arch) if detect_aur_helper; then
             run "$AUR_HELPER" -R jotta-cli
           else
@@ -663,7 +680,7 @@ uninstall_cli() {
     case "$PKGFAMILY" in
       deb)  priv rm -f /etc/apt/sources.list.d/jotta-cli.list /usr/share/keyrings/jotta.gpg ;;
       rpm)  priv rm -f /etc/yum.repos.d/jotta-cli.repo /etc/yum.repos.d/JottaCLI.repo ;;
-      suse) $SUDO zypper --non-interactive removerepo jotta-cli || true
+      suse) priv zypper --non-interactive removerepo jotta-cli || true
             priv rm -f /etc/zypp/repos.d/jotta-cli.repo ;;
     esac
   fi
@@ -679,9 +696,9 @@ EOF
 # File-manager bookmark (best-effort, non-fatal)
 # ---------------------------------------------------------------------------
 add_filemanager_bookmark() {
-  local path="$1" name="$2" bookmarks="$HOME/.config/gtk-3.0/bookmarks"
+  local path="$1" name="$2" bookmarks="$USER_HOME/.config/gtk-3.0/bookmarks"
   command -v xdg-user-dir >/dev/null 2>&1 || return 0
-  [[ -d "$HOME/.config" ]] || return 0
+  [[ -d "$USER_HOME/.config" ]] || return 0
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m echo "file://%s %s" >> %s\n' "$path" "$name" "$bookmarks"
     return 0
