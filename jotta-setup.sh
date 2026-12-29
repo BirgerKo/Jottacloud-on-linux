@@ -20,6 +20,7 @@ set -euo pipefail
 readonly PROGNAME="jotta-setup"
 readonly REPO_HOST="https://repo.jotta.cloud"
 readonly REPO_GPG="${REPO_HOST}/jotta.gpg"
+readonly REPO_GPG_ASCII="${REPO_HOST}/public.asc"
 readonly TOKEN_URL="https://www.jottacloud.com/web/secure"
 
 # ---------------------------------------------------------------------------
@@ -253,7 +254,7 @@ refresh_suse_key() {
   local oldkeys=() k
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta | awk (find old key)\n'
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG_ASCII"
   else
     while IFS= read -r k; do
       [[ -n "$k" ]] && oldkeys+=("$k")
@@ -261,11 +262,12 @@ refresh_suse_key() {
     for k in "${oldkeys[@]}"; do
       priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
     done
-    # Download to a mktemp file (0600 permissions, no symlink/race window),
-    # then import. Piping to `rpm --import -` fails on openSUSE/SUSE rpm.
+    # Download the ASCII-armored key to a mktemp file (0600 permissions, no
+    # symlink/race window), then import. rpm --import requires armored input
+    # and cannot read from stdin on openSUSE/SUSE.
     local keyfile
     keyfile="$(mktemp)"
-    curl -fsSL "$REPO_GPG" -o "$keyfile"
+    curl -fsSL "$REPO_GPG_ASCII" -o "$keyfile"
     priv rpm --import "$keyfile"
     rm -f "$keyfile"
   fi
@@ -286,13 +288,14 @@ install_suse() {
   require_cmd curl
   log "Importing the repository signing key into rpm"
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG_ASCII"
   else
-    # Download to a mktemp file (0600 permissions, no symlink/race window),
-    # then import. Piping to `rpm --import -` fails on openSUSE/SUSE rpm.
+    # Download the ASCII-armored key to a mktemp file (0600 permissions, no
+    # symlink/race window), then import. rpm --import requires armored input
+    # and cannot read from stdin on openSUSE/SUSE.
     local keyfile
     keyfile="$(mktemp)"
-    curl -fsSL "$REPO_GPG" -o "$keyfile"
+    curl -fsSL "$REPO_GPG_ASCII" -o "$keyfile"
     priv rpm --import "$keyfile"
     rm -f "$keyfile"
   fi
