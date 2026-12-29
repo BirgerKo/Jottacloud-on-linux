@@ -20,7 +20,6 @@ set -euo pipefail
 readonly PROGNAME="jotta-setup"
 readonly REPO_HOST="https://repo.jotta.cloud"
 readonly REPO_GPG="${REPO_HOST}/jotta.gpg"
-readonly REPO_GPG_ASCII="${REPO_HOST}/public.asc"
 readonly TOKEN_URL="https://www.jottacloud.com/web/secure"
 
 # ---------------------------------------------------------------------------
@@ -248,13 +247,14 @@ refresh_rpm_key() {
 refresh_suse_key() {
   log "Refreshing the Jottacloud GPG key for rpm/zypper on openSUSE/SUSE"
   require_cmd curl
+  require_cmd gpg
   # 1) Re-import the current key into the rpm database (same mechanism the
   #    documented RPM instructions use: purge old, import new).
   log "Removing any previously imported key, then importing the current one"
   local oldkeys=() k
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta | awk (find old key)\n'
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG_ASCII"
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
   else
     while IFS= read -r k; do
       [[ -n "$k" ]] && oldkeys+=("$k")
@@ -262,12 +262,13 @@ refresh_suse_key() {
     for k in "${oldkeys[@]}"; do
       priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
     done
-    # Download the ASCII-armored key to a mktemp file (0600 permissions, no
-    # symlink/race window), then import. rpm --import requires armored input
-    # and cannot read from stdin on openSUSE/SUSE.
+    # jotta.gpg is binary; rpm --import requires ASCII armor and cannot read
+    # from stdin on openSUSE/SUSE. Convert via GPG to a mktemp file (0600
+    # permissions, no symlink/race window), then import.
+    curl -fsSL "$REPO_GPG" | gpg --import
     local keyfile
     keyfile="$(mktemp)"
-    curl -fsSL "$REPO_GPG_ASCII" -o "$keyfile"
+    gpg --export --armor > "$keyfile"
     priv rpm --import "$keyfile"
     rm -f "$keyfile"
   fi
@@ -286,16 +287,18 @@ refresh_suse_key() {
 install_suse() {
   log "Installing jotta-cli on openSUSE/SUSE using the Jottacloud rpm repository"
   require_cmd curl
+  require_cmd gpg
   log "Importing the repository signing key into rpm"
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s -o tmpfile && rpm --import tmpfile\n' "$REPO_GPG_ASCII"
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && rpm --import tmpfile\n' "$REPO_GPG"
   else
-    # Download the ASCII-armored key to a mktemp file (0600 permissions, no
-    # symlink/race window), then import. rpm --import requires armored input
-    # and cannot read from stdin on openSUSE/SUSE.
+    # jotta.gpg is binary; rpm --import requires ASCII armor and cannot read
+    # from stdin on openSUSE/SUSE. Convert via GPG to a mktemp file (0600
+    # permissions, no symlink/race window), then import.
+    curl -fsSL "$REPO_GPG" | gpg --import
     local keyfile
     keyfile="$(mktemp)"
-    curl -fsSL "$REPO_GPG_ASCII" -o "$keyfile"
+    gpg --export --armor > "$keyfile"
     priv rpm --import "$keyfile"
     rm -f "$keyfile"
   fi
