@@ -99,8 +99,11 @@ jobs:
               # Install
               bash /src/jotta-setup.sh --install -y </dev/null
               # jotta-cli version prints the version then tries to connect to
-              # jottad (not running in container). Verify version string appears.
-              jotta-cli version 2>&1 | grep -q "jotta-cli version"
+              # jottad (not running in container) and exits non-zero. Capture
+              # output first, then verify the version string is present.
+              version_output="$(jotta-cli version 2>&1 || true)"
+              echo "$version_output"
+              echo "$version_output" | grep -q "jotta-cli version"
 
               # Refresh GPG key (exercise key rotation path)
               bash /src/jotta-setup.sh --refresh-key -y </dev/null
