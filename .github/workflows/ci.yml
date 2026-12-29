@@ -81,7 +81,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install jotta-cli in container
+      - name: Full lifecycle in container
         run: |
           docker run --rm \
             -v "$PWD:/src:ro" \
@@ -96,6 +96,14 @@ jobs:
                 zypper --non-interactive install -y curl gpg2 ca-certificates
               fi
 
-              bash /src/jotta-setup.sh --install -y
+              # Install
+              bash /src/jotta-setup.sh --install -y </dev/null
               jotta-cli version
+
+              # Refresh GPG key (exercise key rotation path)
+              bash /src/jotta-setup.sh --refresh-key -y </dev/null
+
+              # Uninstall and verify removal
+              bash /src/jotta-uninstall.sh -y </dev/null
+              ! command -v jotta-cli
             '
