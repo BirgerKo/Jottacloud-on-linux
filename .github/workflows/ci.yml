@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly on Monday 06:00 UTC — catches Jottacloud key rotations
+    # and repo breakage without waiting for a push.
+    - cron: '0 6 * * 1'
 
 jobs:
   shell:
@@ -68,6 +72,7 @@ jobs:
       matrix:
         include:
           - { name: debian-12,           image: debian:12 }
+          - { name: ubuntu-24.04,        image: ubuntu:24.04 }
           - { name: fedora,              image: fedora:latest }
           - { name: opensuse-leap,       image: opensuse/leap:latest }
           - { name: opensuse-tumbleweed, image: opensuse/tumbleweed:latest }
