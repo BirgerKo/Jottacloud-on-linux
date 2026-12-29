@@ -21,7 +21,7 @@ Based on the official documentation:
 |---|---|---|
 | deb | Debian, Ubuntu + derivatives | Official apt repo (`repo.jotta.cloud/debian`) |
 | rpm | RHEL, Fedora, CentOS, Alma, Rocky | Official yum/dnf repo (`repo.jotta.cloud/redhat`) |
-| suse | **openSUSE Leap / Tumbleweed**, SLES | Same RPM repo via `zypper` (key imported via `rpm --import` from a temp file) |
+| suse | **openSUSE Leap / Tumbleweed**, SLES | Same RPM repo via `zypper` (key converted to armor via GPG, imported via `rpm --import` from a temp file) |
 | arch | Arch Linux + derivatives | AUR package `jotta-cli` (yay/paru/trizen/pikaur, `JOTTA_AUR_HELPER` override) |
 | fallback | any other distro | guided pre-compiled binary install from the Jottacloud archive |
 
@@ -31,8 +31,9 @@ Architectures: amd64, i386, arm64, armhf (kernel ≥ 2.6.23).
 
 The Jottacloud RPM repository works on openSUSE with zypper. The script:
 
-1. downloads the ASCII-armored signing key (`public.asc`) to a `mktemp` file
-   (0600 permissions, no race window), then imports it: `rpm --import <tmpfile>`
+1. downloads the signing key (`jotta.gpg`, binary ed25519), converts it to
+   ASCII armor via GPG, writes it to a `mktemp` file (0600 permissions, no
+   race window), then imports it: `rpm --import <tmpfile>`
    (`rpm --import` requires armored input and cannot read from stdin on
    openSUSE/SUSE rpm — `import read failed(0)`)
 2. adds the repo: `sudo zypper ar -f https://repo.jotta.cloud/redhat jotta-cli`
