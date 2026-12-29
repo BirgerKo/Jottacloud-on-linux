@@ -1,0 +1,795 @@
+#!/usr/bin/env bash
+#
+# jotta-setup.sh — universal Jottacloud CLI setup & folder-integration tool
+#
+# Automates the documented installation of the Jottacloud command-line tool
+# (jotta-cli / jottad) on any Linux distro, then guides the user through
+# login and folder integration (sync folder or backup folder).
+#
+# Supported package paths:
+#   deb-based  : Debian, Ubuntu and derivatives      (repo.jotta.cloud/debian)
+#   rpm-based  : RHEL, Fedora, CentOS, Alma, Rocky   (repo.jotta.cloud/redhat)
+#   suse-based : openSUSE Leap / Tumbleweed, SLES    (repo.jotta.cloud/redhat via zypper)
+#   arch-based : Arch Linux and derivatives          (AUR package jotta-cli)
+#   fallback   : any other distro -> pre-compiled binaries from the Jottacloud archive
+#
+# Docs: https://docs.jottacloud.com/en/collections/178055-our-command-line-tool
+#
+set -euo pipefail
+
+readonly PROGNAME="jotta-setup"
+readonly REPO_HOST="https://repo.jotta.cloud"
+readonly REPO_GPG="${REPO_HOST}/jotta.gpg"
+readonly TOKEN_URL="https://www.jottacloud.com/web/secure"
+
+# ---------------------------------------------------------------------------
+# Globals set during detection
+# ---------------------------------------------------------------------------
+ARCH=""          # amd64 | i386 | arm64 | armhf | unsupported
+PKGFAMILY=""     # deb | rpm | suse | arch | fallback
+OSPRETTY=""      # human-readable distro name
+INVOKING_USER="" # user that should own login/sync (may differ under sudo)
+SUDO=""
+ASSUME_YES=0
+DRY_RUN=0
+TARGET_PATH=""
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
+err()  { printf '\033[1;31mERR:\033[0m %s\n' "$*" >&2; }
+
+confirm() {  # confirm "question" -> returns 0 on yes
+  local prompt="$1" reply
+  if [[ $ASSUME_YES -eq 1 ]]; then log "Auto-yes: $prompt"; return 0; fi
+  read -r -p "$(printf '\033[1m%s\033[0m [y/N] ' "$prompt")" reply
+  [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+prompt() {  # prompt "question" "default" -> echoes answer
+  local question="$1" def="${2:-}" answer
+  if [[ $ASSUME_YES -eq 1 ]]; then echo "$def"; return 0; fi
+  read -r -p "$question" answer
+  echo "${answer:-$def}"
+}
+
+run() {  # run a command, respecting DRY_RUN
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+run_shell() {  # run_shell "command string" (needed for pipes/redirects)
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m %s\n' "$*"
+  else
+    bash -c "$*"
+  fi
+}
+
+priv() {  # prefix with sudo when needed
+  if [[ $EUID -eq 0 ]]; then
+    run "$@"
+  else
+    run $SUDO "$@"
+  fi
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || { err "Required command not found: $1"; exit 1; }
+}
+
+# ---------------------------------------------------------------------------
+# Detection
+# ---------------------------------------------------------------------------
+detect_arch() {
+  local m
+  m="$(uname -m)"
+  case "$m" in
+    x86_64)        ARCH="amd64" ;;
+    i386|i686)     ARCH="i386" ;;
+    aarch64|arm64) ARCH="arm64" ;;
+    armv6l|armv7l|armhf) ARCH="armhf" ;;
+    *)
+      ARCH="unsupported"
+      err "Unsupported architecture: $m (supported: amd64, i386, arm64, armhf)"
+      ;;
+  esac
+}
+
+detect_pkgfamily() {
+  local id="" id_like=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OSPRETTY="${PRETTY_NAME:-Linux}"
+    id="${ID:-}"
+    id_like="${ID_LIKE:-}"
+  else
+    OSPRETTY="Unknown Linux"
+  fi
+
+  # Tier 1: explicit distro identity (most reliable — a stray foreign package
+  # manager on the system cannot misroute us).
+  case " $id $id_like " in
+    *" opensuse "*|*" opensuse-tumbleweed "*|*" opensuse-leap "*|*" suse "*|*" sles "*)
+      command -v zypper >/dev/null 2>&1 && PKGFAMILY="suse" ;;
+    *" debian "*|*" ubuntu "*)
+      PKGFAMILY="deb" ;;
+    *" fedora "*|*" rhel "*|*" centos "*|*" redhat "*)
+      PKGFAMILY="rpm" ;;
+    *" arch "*)
+      PKGFAMILY="arch" ;;
+  esac
+
+  # Tier 2: fall back to whichever package manager is present.
+  if [[ -z "${PKGFAMILY:-}" ]]; then
+    if command -v apt-get >/dev/null 2>&1 || [[ -f /etc/debian_version ]]; then
+      PKGFAMILY="deb"
+    elif command -v zypper >/dev/null 2>&1; then
+      PKGFAMILY="suse"
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+      PKGFAMILY="rpm"
+    elif command -v pacman >/dev/null 2>&1; then
+      PKGFAMILY="arch"
+    else
+      PKGFAMILY="fallback"
+    fi
+  fi
+}
+
+detect_priv() {
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    SUDO=""
+    [[ $EUID -eq 0 ]] || { err "Not root and sudo not available."; exit 1; }
+  fi
+  local user
+  user="${SUDO_USER:-${USER:-}}"
+  [[ -n "$user" ]] || user="$(id -un)"
+  INVOKING_USER="$user"
+}
+
+show_environment() {
+  log "Detected environment:"
+  echo "    OS/arch   : $OSPRETTY ($ARCH)"
+  echo "    Family    : $PKGFAMILY"
+  echo "    User      : $INVOKING_USER (euid=$EUID)"
+}
+
+# ---------------------------------------------------------------------------
+# Install: deb-based (Debian, Ubuntu and derivatives)
+# Per: Jottacloud CLI for Linux - Debian Packages
+# ---------------------------------------------------------------------------
+install_deb() {
+  log "Installing jotta-cli from the official Jottacloud apt repository"
+  require_cmd curl
+  log "Installing dependencies (curl apt-transport-https ca-certificates)"
+  priv apt-get install -y curl apt-transport-https ca-certificates
+  log "Obtaining the repository signing key"
+  priv curl -fsSL "$REPO_GPG" -o /usr/share/keyrings/jotta.gpg
+  log "Adding repository to apt sources"
+  echo "deb [signed-by=/usr/share/keyrings/jotta.gpg] $REPO_HOST/debian debian main" \
+    | priv tee /etc/apt/sources.list.d/jotta-cli.list >/dev/null
+  log "Refreshing package index"
+  priv apt-get update
+  log "Installing jotta-cli"
+  priv apt-get install -y jotta-cli
+}
+
+refresh_deb_key() {
+  log "Refreshing the Jottacloud GPG key (fixes expired-key warnings)"
+  priv curl -fsSL "$REPO_GPG" -o /usr/share/keyrings/jotta.gpg
+  echo "deb [signed-by=/usr/share/keyrings/jotta.gpg] $REPO_HOST/debian debian main" \
+    | priv tee /etc/apt/sources.list.d/jotta-cli.list >/dev/null
+  priv apt-get update
+}
+
+# ---------------------------------------------------------------------------
+# Install: rpm-based (RHEL, Fedora, CentOS, Alma, Rocky)
+# Per: Jottacloud CLI for Linux - RPM packages
+# ---------------------------------------------------------------------------
+rpm_repo_file() {
+  cat <<EOF
+[jotta-cli]
+name=Jottacloud CLI
+baseurl=$REPO_HOST/redhat
+gpgcheck=1
+gpgkey=$REPO_GPG
+EOF
+}
+
+write_rpm_repo() {
+  rpm_repo_file | priv tee /etc/yum.repos.d/JottaCLI.repo >/dev/null
+}
+
+rpm_installer() {
+  if command -v dnf >/dev/null 2>&1; then echo "dnf"; else echo "yum"; fi
+}
+
+install_rpm() {
+  local pkgmgr
+  pkgmgr="$(rpm_installer)"
+  log "Installing jotta-cli from the official Jottacloud rpm repository ($pkgmgr)"
+  log "Writing /etc/yum.repos.d/JottaCLI.repo"
+  write_rpm_repo
+  log "Installing jotta-cli"
+  priv "$pkgmgr" install -y jotta-cli
+}
+
+refresh_rpm_key() {
+  log "Purging the old GPG key and importing the current one"
+  require_cmd gpg
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor | %s rpm --import -\n' \
+      "$REPO_GPG" "${SUDO:-sudo}"
+  else
+    curl -fsSL "$REPO_GPG" | gpg --import
+    gpg --export --armor | priv rpm --import -
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Install: openSUSE / SUSE (zypper)
+# The Jottacloud RPM repo is compatible with zypper; on Tumbleweed/Leap the
+# documented steps translate to: import the key with rpm --import, add the
+# repo with zypper ar, then zypper install jotta-cli.
+# ---------------------------------------------------------------------------
+refresh_suse_key() {
+  log "Refreshing the Jottacloud GPG key for rpm/zypper on openSUSE/SUSE"
+  require_cmd curl
+  # 1) Re-import the current key into the rpm database (same mechanism the
+  #    documented RPM instructions use: purge old, import new).
+  log "Removing any previously imported key, then importing the current one"
+  local oldkeys=() k
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m rpm -q gpg-pubkey --qf ... | grep -i jotta | awk (find old key)\n'
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | rpm --import -\n' "$REPO_GPG"
+  else
+    while IFS= read -r k; do
+      [[ -n "$k" ]] && oldkeys+=("$k")
+    done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | grep -i jotta)
+    for k in "${oldkeys[@]}"; do
+      priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
+    done
+    # Import straight from the network into rpm; never touches disk, so
+    # there is no symlink/race window in a world-writable directory.
+    curl -fsSL "$REPO_GPG" | priv rpm --import -
+  fi
+  # 2) Re-verify the repository against the new key.
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m zypper lr jotta-cli (check repo exists)\n'
+    printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli\n'
+  elif $SUDO zypper lr jotta-cli >/dev/null 2>&1; then
+    log "Refreshing repository metadata to re-verify signatures"
+    $SUDO zypper --non-interactive --gpg-auto-import-keys refresh jotta-cli
+  else
+    warn "Repository 'jotta-cli' not defined; run '--install' to add it."
+  fi
+}
+
+install_suse() {
+  log "Installing jotta-cli on openSUSE/SUSE using the Jottacloud rpm repository"
+  require_cmd curl
+  log "Importing the repository signing key into rpm (streamed, not written to disk)"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | rpm --import -\n' "$REPO_GPG"
+  else
+    # Piped directly into rpm: no temp file in a world-writable directory,
+    # so no symlink/race window. Same pattern as refresh_rpm_key.
+    curl -fsSL "$REPO_GPG" | priv rpm --import -
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive --gpg-auto-import-keys ar -f %s/redhat jotta-cli\n' "$REPO_HOST"
+    printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive refresh jotta-cli\n'
+    printf '\033[1;36m[DRY-RUN]\033[0m zypper --non-interactive install jotta-cli\n'
+  else
+    log "Adding the repository definition"
+    $SUDO zypper --non-interactive --gpg-auto-import-keys ar -f "$REPO_HOST/redhat" jotta-cli
+    log "Refreshing repository metadata"
+    $SUDO zypper --non-interactive refresh jotta-cli
+    log "Installing jotta-cli"
+    $SUDO zypper --non-interactive install jotta-cli
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Install: Arch Linux and derivatives (AUR)
+# Per: Jottacloud CLI for Linux - AUR Package
+# ---------------------------------------------------------------------------
+AUR_HELPER=""
+
+detect_aur_helper() {
+  # Check an explicit override first (JOTTA_AUR_HELPER=paru ./jotta-setup.sh ...),
+  # then common AUR helpers in order of popularity. All of them share the
+  # -S --needed interface, so the same invocation works for whichever is found.
+  local h
+  if [[ -n "${JOTTA_AUR_HELPER:-}" ]] && command -v "$JOTTA_AUR_HELPER" >/dev/null 2>&1; then
+    AUR_HELPER="$JOTTA_AUR_HELPER"
+    return 0
+  fi
+  for h in yay paru trizen pikaur; do
+    if command -v "$h" >/dev/null 2>&1; then
+      AUR_HELPER="$h"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_arch() {
+  log "Installing jotta-cli from the AUR"
+  if detect_aur_helper; then
+    log "Using AUR helper: $AUR_HELPER"
+    run "$AUR_HELPER" -S --needed jotta-cli
+  else
+    warn "No AUR helper found (checked: yay, paru, trizen, pikaur)."
+    warn "Set JOTTA_AUR_HELPER=<name> to use a different one."
+    warn "Manual fallback (makepkg):"
+    cat <<'EOF'
+    git clone https://aur.archlinux.org/jotta-cli.git /tmp/jotta-cli
+    cd /tmp/jotta-cli && makepkg -si
+EOF
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Install fallback: pre-compiled binaries for any other distro
+# Per: "What platforms and architectures are supported by Jottacloud CLI?"
+# ---------------------------------------------------------------------------
+install_fallback() {
+  warn "No supported package manager detected on this system."
+  warn "Falling back to pre-compiled binaries (manual updates required)."
+  confirm "Download and install jotta-cli binaries into /usr/local/bin?" || return 1
+  log "The download archive is available at:"
+  echo "    https://repo.jotta.cloud/archives/  (see 'our archive' link in the docs)"
+  warn "Automatic binary download is not implemented to avoid guessing URLs."
+  warn "Please download the tarball for $ARCH from the archive, extract it,"
+  warn "and place 'jotta-cli' and 'jottad' in /usr/local/bin, then re-run this script."
+  return 1
+}
+
+refresh_repo_key() {
+  case "$PKGFAMILY" in
+    deb)  refresh_deb_key ;;
+    rpm)  refresh_rpm_key ;;
+    suse) refresh_suse_key ;;
+    *)    err "Key refresh not supported for family: $PKGFAMILY" ;;
+  esac
+}
+
+is_installed() { command -v jotta-cli >/dev/null 2>&1; }
+
+install_cli() {
+  if is_installed; then
+    log "jotta-cli is already installed:"
+    run jotta-cli version || true
+    confirm "Run a package upgrade instead?" || return 0
+    case "$PKGFAMILY" in
+      deb)   priv apt-get install --only-upgrade -y jotta-cli ;;
+      rpm)   priv "$(rpm_installer)" update -y jotta-cli ;;
+      suse)  $SUDO zypper --non-interactive update jotta-cli ;;
+      arch)  if detect_aur_helper; then
+               run "$AUR_HELPER" -S --needed jotta-cli
+             else
+               warn "Reinstall/upgrade via your AUR helper."
+             fi ;;
+      *)     warn "Binary installs must be updated manually." ;;
+    esac
+    return 0
+  fi
+  case "$PKGFAMILY" in
+    deb)      install_deb ;;
+    rpm)      install_rpm ;;
+    suse)     install_suse ;;
+    arch)     install_arch ;;
+    fallback) install_fallback ;;
+  esac
+  log "Installation step finished."
+}
+
+# ---------------------------------------------------------------------------
+# Post-install wiring
+# ---------------------------------------------------------------------------
+resolve_run_jottad() {
+  # Return the absolute path of run_jottad, searching PATH and the standard
+  # package binary dirs. A non-interactive login shell (su -, runuser -l)
+  # may not source the user's full PATH, so we never rely on PATH lookup alone.
+  local p d
+  if p="$(command -v run_jottad 2>/dev/null)" && [[ -n "$p" ]]; then
+    echo "$p"; return 0
+  fi
+  for d in /usr/bin /usr/sbin /usr/local/bin /bin; do
+    if [[ -x "$d/run_jottad" ]]; then echo "$d/run_jottad"; return 0; fi
+  done
+  return 1
+}
+
+start_daemon() {
+  local runner uid
+  if ! runner="$(resolve_run_jottad)"; then
+    warn "'run_jottad' not found on PATH or in /usr/bin, /usr/sbin, /usr/local/bin."
+    warn "It ships with the jotta-cli package; re-run this step after installation."
+    return 0
+  fi
+  uid="$(id -u "$INVOKING_USER")"
+  log "Starting jottad in the systemd user slice (as $INVOKING_USER)"
+
+  # Case 1: we already run as the target user (script invoked without sudo,
+  # or with sudo -u). PATH and the user's session environment are intact —
+  # run the helper directly, no login shell needed.
+  if [[ "$(id -un)" == "$INVOKING_USER" ]]; then
+    run "$runner" || warn "run_jottad failed; try running it from a normal terminal session."
+    return 0
+  fi
+
+  # Case 2: elevated (sudo/root) on behalf of another user. jottad runs in a
+  # systemd *user* slice, so it needs the user's session manager (XDG_RUNTIME_DIR
+  # and the session D-Bus at $XDG_RUNTIME_DIR/bus). 'su - user' gives neither
+  # and can fail or hang, so we don't use it.
+  if [[ ! -d "/run/user/$uid" ]]; then
+    log "No active systemd user session for $INVOKING_USER"
+    log "Enabling lingering to start the user manager (also enables boot start)"
+    enable_boot_start || true
+    if [[ $DRY_RUN -ne 1 ]]; then
+      local i=0
+      while [[ ! -d "/run/user/$uid" && $i -lt 10 ]]; do sleep 1; i=$((i+1)); done
+    fi
+  fi
+  if [[ -d "/run/user/$uid" || $DRY_RUN -eq 1 ]]; then
+    if command -v runuser >/dev/null 2>&1; then
+      # runuser without -l keeps a minimal env; we add XDG_RUNTIME_DIR so that
+      # 'systemctl --user' inside run_jottad reaches the user's session manager.
+      if [[ $DRY_RUN -eq 1 ]]; then
+        printf '\033[1;36m[DRY-RUN]\033[0m runuser -u %s -- env XDG_RUNTIME_DIR=/run/user/%s %s\n' \
+          "$INVOKING_USER" "$uid" "$runner"
+      else
+        runuser -u "$INVOKING_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" "$runner" \
+          || warn "run_jottad failed via runuser; log in as $INVOKING_USER and run: $runner"
+      fi
+    elif command -v sudo >/dev/null 2>&1; then
+      # runuser is unavailable; since we are already root, sudo -u performs the
+      # same privilege drop without any further password prompt.
+      if [[ $DRY_RUN -eq 1 ]]; then
+        printf '\033[1;36m[DRY-RUN]\033[0m sudo -u %s env XDG_RUNTIME_DIR=/run/user/%s %s\n' \
+          "$INVOKING_USER" "$uid" "$runner"
+      else
+        sudo -u "$INVOKING_USER" env "XDG_RUNTIME_DIR=/run/user/$uid" "$runner" \
+          || warn "run_jottad failed via sudo -u; log in as $INVOKING_USER and run: $runner"
+      fi
+    else
+      warn "Neither 'runuser' nor 'sudo' available. Log in as $INVOKING_USER and run: $runner"
+    fi
+  else
+    warn "Could not establish a systemd user session for $INVOKING_USER."
+    warn "Log in as that user (lingering takes effect next boot) and run: $runner"
+  fi
+}
+
+enable_boot_start() {
+  log "Enabling jottad to start at boot (user session via systemd lingering)"
+  require_cmd loginctl
+  priv loginctl enable-linger "$INVOKING_USER"
+  echo "    jottad now starts at boot time for $INVOKING_USER."
+  echo "    See: https://wiki.archlinux.org/title/systemd/User#Automatic_start-up_of_systemd_user_instances"
+}
+
+enable_shell_completion() {
+  local shell rcfile completion_dir
+  shell="$(basename "${SHELL:-/bin/bash}")"
+  case "$shell" in
+    bash) rcfile="$HOME/.bashrc" ;;
+    zsh)  rcfile="$HOME/.zshrc" ;;
+    fish) rcfile="$HOME/.config/fish/config.fish" ;;
+    *)    warn "Shell completion not supported for shell: $shell"; return 0 ;;
+  esac
+  confirm "Install shell completion for $shell?" || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m jotta-cli completion %s >> %s\n' "$shell" "$rcfile"
+    return 0
+  fi
+  if ! is_installed; then err "jotta-cli not installed."; return 1; fi
+  jotta-cli completion "$shell" >> "$rcfile"
+  log "Completion appended to $rcfile (takes effect in new shells)."
+}
+
+# ---------------------------------------------------------------------------
+# Login
+# ---------------------------------------------------------------------------
+do_login() {
+  is_installed || { err "jotta-cli is not installed."; return 1; }
+  log "Logging in to Jottacloud"
+  echo "    1) Accept the terms and conditions when prompted."
+  echo "    2) You need a Personal Login Token."
+  echo "       Generate one here: $TOKEN_URL"
+  echo "    3) Choose a device name (suggestion: $(hostname))."
+  confirm "Open the token page in a browser and continue?" || true
+  if command -v xdg-open >/dev/null 2>&1; then
+    run xdg-open "$TOKEN_URL" 2>/dev/null || true
+  fi
+  run jotta-cli login
+}
+
+# ---------------------------------------------------------------------------
+# Folder integration
+# ---------------------------------------------------------------------------
+default_sync_root() {
+  local desktop
+  desktop="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+  if [[ -n "${desktop}" && -d "${desktop}" ]]; then
+    echo "${desktop}/Jottacloud"
+  else
+    echo "$HOME/Jottacloud"
+  fi
+}
+
+setup_sync_folder() {
+  local root
+  is_installed || { err "jotta-cli is not installed."; return 1; }
+  log "Setting up the Jottacloud sync folder"
+  if [[ -n "${TARGET_PATH:-}" ]]; then
+    root="$TARGET_PATH"
+  else
+    root="$(prompt "Sync folder location [$(default_sync_root)]: " "$(default_sync_root)")"
+  fi
+  if [[ -e "$root" && -n "$(ls -A "$root" 2>/dev/null)" ]]; then
+    warn "'$root' exists and is not empty."
+    confirm "Continue anyway? jotta-cli may mirror remote deletions locally!" || return 1
+  fi
+  run mkdir -p "$root"
+  run jotta-cli sync setup --root "$root"
+  log "Starting continuous sync"
+  run jotta-cli sync start
+  cat <<EOF
+
+    IMPORTANT (from the docs):
+    * Only move the sync folder with: jotta-cli sync move NEW_FOLDER
+    * Never move/delete it manually — jotta-cli may think files were deleted
+      and mirror that deletion on jottacloud.com.
+    * Watch activity with:  jotta-cli observe --sync
+    * Stop sync with:       jotta-cli sync stop
+    * Reset sync with:      jotta-cli sync reset   (does NOT delete files)
+EOF
+  add_filemanager_bookmark "$root" "Jottacloud"
+}
+
+add_backup_folder() {
+  local folder
+  is_installed || { err "jotta-cli is not installed."; return 1; }
+  log "Adding a folder to continuous backup"
+  if [[ -n "${TARGET_PATH:-}" ]]; then
+    folder="$TARGET_PATH"
+  else
+    folder="$(prompt "Folder to back up (absolute path): " "")"
+  fi
+  [[ -n "$folder" && -d "$folder" ]] || { err "Not an existing directory: $folder"; return 1; }
+  if ! run jotta-cli add "$folder"; then
+    if getent group jottad >/dev/null 2>&1; then
+      warn "The add command failed — this is usually a permissions problem."
+      confirm "Run the permissions fix for this folder now?" && fix_permissions "$folder"
+    fi
+  fi
+  log "Backup folder added. Trigger an initial scan with: jotta-cli scan"
+}
+
+# ---------------------------------------------------------------------------
+# Permissions helper (per 'Jottacloud CLI and permissions on Linux')
+# ---------------------------------------------------------------------------
+fix_permissions() {
+  local folder="${1:-}"
+  [[ -z "$folder" && -n "${TARGET_PATH:-}" ]] && folder="$TARGET_PATH"
+  [[ -z "$folder" ]] && folder="$(prompt "Folder to fix permissions for: " "")"
+  [[ -d "$folder" ]] || { err "Not a directory: $folder"; return 1; }
+  if ! getent group jottad >/dev/null 2>&1; then
+    warn "Group 'jottad' does not exist; nothing to fix via group sharing."
+    return 1
+  fi
+  log "Adding $INVOKING_USER to the jottad group"
+  priv usermod -a -G jottad "$INVOKING_USER"
+  log "Changing group ownership of '$folder' to jottad"
+  priv chgrp -R jottad "$folder"
+  log "Ensuring group read + directory-traverse permissions"
+  priv chmod -R g+r "$folder"
+  run find "$folder" -type d -exec chmod g+x {} +
+  cat <<EOF
+
+    IMPORTANT:
+    * Log out and back in (or run 'newgrp jottad') for group membership to apply.
+    * Parent folders ($HOME, and each parent of the target) also need
+      read+execute for the group.
+    * Example (from the docs):
+        find $folder -type d -exec chmod g+x {} \;
+        chmod -R g+r $folder
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Status / logs / uninstall
+# ---------------------------------------------------------------------------
+show_status() {
+  is_installed || { err "jotta-cli is not installed."; return 1; }
+  log "jotta-cli status:"
+  run jotta-cli status || true
+  log "Log file location:"
+  run jotta-cli logfile || true
+  log "Recent sync log (last 20 entries):"
+  run jotta-cli sync log -n20 || true
+}
+
+uninstall_cli() {
+  confirm "Remove the jotta-cli package (repo config kept unless asked)?" || return 0
+  case "$PKGFAMILY" in
+    deb)  priv apt-get remove -y jotta-cli ;;
+    rpm)  priv "$(rpm_installer)" remove -y jotta-cli ;;
+    suse) $SUDO zypper --non-interactive remove jotta-cli ;;
+    arch) if detect_aur_helper; then
+            run "$AUR_HELPER" -R jotta-cli
+          else
+            warn "Remove via your AUR helper (e.g. yay -R jotta-cli)."
+          fi ;;
+    *)    warn "Binary installs: remove /usr/local/bin/jotta-cli and jottad manually." ;;
+  esac
+  if confirm "Also remove the repository configuration?" ; then
+    case "$PKGFAMILY" in
+      deb)  priv rm -f /etc/apt/sources.list.d/jotta-cli.list /usr/share/keyrings/jotta.gpg ;;
+      rpm)  priv rm -f /etc/yum.repos.d/JottaCLI.repo ;;
+      suse) $SUDO zypper --non-interactive removerepo jotta-cli || true ;;
+    esac
+  fi
+  cat <<'EOF'
+
+    NOTE: your local sync folder and any backed-up files were NOT touched,
+    and nothing on jottacloud.com was deleted.
+    If you no longer want sync, run: jotta-cli sync reset
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# File-manager bookmark (best-effort, non-fatal)
+# ---------------------------------------------------------------------------
+add_filemanager_bookmark() {
+  local path="$1" name="$2" bookmarks="$HOME/.config/gtk-3.0/bookmarks"
+  command -v xdg-user-dir >/dev/null 2>&1 || return 0
+  [[ -d "$HOME/.config" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m echo "file://%s %s" >> %s\n' "$path" "$name" "$bookmarks"
+    return 0
+  fi
+  if ! grep -qF "file://$path" "$bookmarks" 2>/dev/null; then
+    mkdir -p "$(dirname "$bookmarks")"
+    echo "file://$path $name" >> "$bookmarks"
+    log "Added file-manager bookmark: $name (GTK-based file managers)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Full setup
+# ---------------------------------------------------------------------------
+full_setup() {
+  install_cli
+  start_daemon
+  enable_boot_start
+  enable_shell_completion || true
+  do_login
+  local mode
+  mode="$(prompt "Integrate as [s]ync folder or [b]ackup folder? [s]: " "s")"
+  case "${mode:0:1}" in
+    b|B) add_backup_folder ;;
+    *)   setup_sync_folder ;;
+  esac
+  show_status || true
+  log "Setup complete. Useful commands: jotta-cli status | observe --sync | tail"
+}
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+usage() {
+  cat <<EOF
+$PROGNAME — universal Jottacloud CLI setup & folder-integration tool
+
+Usage:
+  $PROGNAME                 interactive menu
+  $PROGNAME --full          full setup (install, login, folder integration)
+  $PROGNAME --install       install or update jotta-cli only
+  $PROGNAME --login         log in / register this device
+  $PROGNAME --sync ROOT     set up the sync folder at ROOT and start sync
+  $PROGNAME --backup DIR    add DIR to continuous backup
+  $PROGNAME --linger        enable jottad start at boot (systemd lingering)
+  $PROGNAME --fix-perms DIR fix group permissions for jottad on DIR
+  $PROGNAME --status        show status, logs and recent sync activity
+  $PROGNAME --uninstall     remove the package and (optionally) repo config
+  $PROGNAME --refresh-key   refresh the repo GPG key (expired-key errors)
+
+Options:
+  -y, --yes       accept all defaults (non-interactive where possible)
+  -n, --dry-run   print commands instead of executing them
+  -h, --help      this help
+
+Supported: Debian/Ubuntu (deb), RHEL/Fedora/CentOS (rpm), openSUSE/SUSE
+(zypper), Arch (AUR), and a guided binary fallback for other distros.
+Docs: https://docs.jottacloud.com/en/collections/178055-our-command-line-tool
+EOF
+}
+
+main() {
+  local mode="" args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes)     ASSUME_YES=1 ;;
+      -n|--dry-run) DRY_RUN=1 ;;
+      -h|--help)    mode="--help" ;;
+      --*)         if [[ -z "$mode" ]]; then mode="$1"; else args+=("$1"); fi ;;
+      *)           args+=("$1") ;;
+    esac
+    shift
+  done
+  [[ -n "$mode" ]] || mode="menu"
+
+  case "$mode" in
+    --sync|--backup|--fix-perms)
+      [[ ${#args[@]} -gt 0 ]] && TARGET_PATH="${args[0]}"
+      ;;
+  esac
+
+  detect_arch
+  detect_pkgfamily
+  detect_priv
+  show_environment
+
+  case "$mode" in
+    --full)          full_setup ;;
+    --install)       install_cli ;;
+    --login)         do_login ;;
+    --sync)          setup_sync_folder ;;
+    --backup)        add_backup_folder ;;
+    --linger)        enable_boot_start ;;
+    --fix-perms)     fix_permissions "" ;;
+    --status)        show_status ;;
+    --uninstall)     uninstall_cli ;;
+    --refresh-key)   refresh_repo_key ;;
+    -h|--help)       usage ;;
+    menu)
+      cat <<'MENU'
+
+  1) Full setup (install → login → folder)
+  2) Install / update the CLI
+  3) Log in / register device
+  4) Set up the sync folder
+  5) Add a backup folder
+  6) Enable start-at-boot
+  7) Fix folder permissions for jottad
+  8) Status & logs
+  9) Refresh repository GPG key
+  u) Uninstall
+  0) Exit
+MENU
+      read -r -p "Select an option: " choice
+      case "$choice" in
+        1) full_setup ;;
+        2) install_cli ;;
+        3) do_login ;;
+        4) setup_sync_folder ;;
+        5) add_backup_folder ;;
+        6) enable_boot_start ;;
+        7) fix_permissions "" ;;
+        8) show_status ;;
+        9) refresh_repo_key ;;
+        u) uninstall_cli ;;
+        0) exit 0 ;;
+        *) err "Invalid choice" ;;
+      esac
+      ;;
+    *)
+      err "Unknown mode: $mode"; usage; exit 1
+      ;;
+  esac
+}
+
+main "$@"
