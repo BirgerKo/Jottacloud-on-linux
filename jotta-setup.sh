@@ -208,22 +208,29 @@ purge_rpm_keys() {
 }
 
 # Download the binary signing key, convert to ASCII armor via GPG, and import
-# into the rpm database. Uses a mktemp file (0600, no symlink/race window)
-# because rpm --import cannot read from stdin on openSUSE/SUSE.
+# Download the binary signing key, convert to ASCII armor, and import into
+# the rpm database. Uses an isolated temporary GNUPGHOME so the user's
+# personal keyring is never touched, and only the Jottacloud key is exported
+# (not every key in the user's keyring). The armor file is a mktemp file
+# (0600, no symlink/race window) because rpm --import cannot read from stdin
+# on openSUSE/SUSE.
 import_rpm_key() {
   require_cmd curl
   require_cmd gpg
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | gpg --import && gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
+    printf '\033[1;36m[DRY-RUN]\033[0m curl -fsSL %s | GNUPGHOME=tmphome gpg --import && GNUPGHOME=tmphome gpg --export --armor > tmpfile && %s rpm --import tmpfile\n' \
       "$REPO_GPG" "${SUDO:-sudo}"
     return 0
   fi
-  curl -fsSL "$REPO_GPG" | gpg --import
-  local keyfile
+  local tmphome keyfile
+  tmphome="$(mktemp -d)"
+  chmod 700 "$tmphome"
   keyfile="$(mktemp)"
-  gpg --export --armor > "$keyfile"
+  curl -fsSL "$REPO_GPG" | GNUPGHOME="$tmphome" gpg --batch --import
+  GNUPGHOME="$tmphome" gpg --batch --export --armor > "$keyfile"
   priv rpm --import "$keyfile"
   rm -f "$keyfile"
+  rm -rf "$tmphome"
 }
 
 # Generate the .repo file content. Shared by dnf/yum and zypper.
