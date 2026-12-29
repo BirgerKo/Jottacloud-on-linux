@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   shell:
@@ -56,3 +57,39 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck >/dev/null
           shellcheck jotta-setup.sh jotta-uninstall.sh
+
+  install:
+    name: Install on ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: debian-12,           image: debian:12 }
+          - { name: fedora,              image: fedora:latest }
+          - { name: opensuse-leap,       image: opensuse/leap:latest }
+          - { name: opensuse-tumbleweed, image: opensuse/tumbleweed:latest }
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install jotta-cli in container
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -w /src \
+            ${{ matrix.image }} \
+            bash -eu -o pipefail -c '
+              if command -v apt-get >/dev/null; then
+                apt-get update -qq && apt-get install -y -qq curl gpg ca-certificates
+              elif command -v dnf >/dev/null; then
+                dnf install -y curl gnupg2 ca-certificates
+              elif command -v zypper >/dev/null; then
+                zypper --non-interactive install -y curl gpg2 ca-certificates
+              fi
+
+              bash /src/jotta-setup.sh --install -y
+              jotta-cli version
+            '
