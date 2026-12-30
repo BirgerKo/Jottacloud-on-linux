@@ -235,7 +235,7 @@ strip_legacy_completion() {  # strip_legacy_completion <shell> <rcfile>
 # Step 4: remove shell completion lines
 # ---------------------------------------------------------------------------
 remove_completion() {
-  local rcfile shell line tmp has_line=0 has_legacy=0
+  local rcfile shell line tmp rc has_line=0 has_legacy=0
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
     bash) rcfile="$USER_HOME/.bashrc" ;;
@@ -259,7 +259,12 @@ remove_completion() {
   # Drop only the exact line that setup added; any other line that mentions
   # jotta-cli is the user's own.
   tmp="$(mktemp)"
-  grep -vxF -- "$line" "$rcfile" > "$tmp" || true
+  rc=0
+  grep -vxF -- "$line" "$rcfile" > "$tmp" || rc=$?
+  if [[ $rc -gt 1 ]]; then
+    rm -f "$tmp"
+    return "$rc"
+  fi
   cat "$tmp" > "$rcfile"
   rm -f "$tmp"
   log "Removed completion (backup: $rcfile.jotta-uninstall.bak)"
