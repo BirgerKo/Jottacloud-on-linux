@@ -14,6 +14,7 @@ Based on the official documentation:
 |---|---|
 | `jotta-setup.sh` | Install, login, sync/backup folder integration, helpers |
 | `jotta-uninstall.sh` | Fully reverse the setup (safe, guarded) |
+| `tests/dry-run-checks.sh` | Behaviour checks that need no network and change nothing (run in CI) |
 
 ## Supported distros
 

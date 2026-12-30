@@ -22,7 +22,7 @@ jobs:
       - name: Syntax check (bash -n)
         run: |
           fail=0
-          for script in jotta-setup.sh jotta-uninstall.sh; do
+          for script in jotta-setup.sh jotta-uninstall.sh tests/dry-run-checks.sh; do
             if [[ ! -f "$script" ]]; then
               echo "::error::Missing file: $script"
               fail=1
@@ -40,7 +40,7 @@ jobs:
       - name: Executable bit check
         run: |
           fail=0
-          for script in jotta-setup.sh jotta-uninstall.sh; do
+          for script in jotta-setup.sh jotta-uninstall.sh tests/dry-run-checks.sh; do
             if [[ -x "$script" ]]; then
               echo "OK: $script is executable"
             else
@@ -57,10 +57,13 @@ jobs:
           ./jotta-setup.sh --dry-run --install -y </dev/null >/dev/null
           echo "OK: dry-run modes exit cleanly"
 
+      - name: Dry-run behaviour checks
+        run: ./tests/dry-run-checks.sh
+
       - name: ShellCheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck >/dev/null
-          shellcheck jotta-setup.sh jotta-uninstall.sh
+          shellcheck jotta-setup.sh jotta-uninstall.sh tests/dry-run-checks.sh
 
   install:
     name: Install on ${{ matrix.name }}
@@ -88,9 +91,9 @@ jobs:
             -w /src \
             ${{ matrix.image }} \
             bash -eu -o pipefail -c '
-              if command -v apt-get >/dev/null; then
-                apt-get update -qq && apt-get install -y -qq curl gpg ca-certificates
-              elif command -v dnf >/dev/null; then
+              # No preparation on apt-based images: the script must install
+              # its own prerequisites there, starting from a bare image.
+              if command -v dnf >/dev/null; then
                 dnf install -y curl gnupg2 ca-certificates
               elif command -v zypper >/dev/null; then
                 zypper --non-interactive install -y curl gpg2 ca-certificates
@@ -106,9 +109,19 @@ jobs:
               echo "$version_output" | grep -q "jotta-cli version"
 
               # Refresh GPG key (exercise key rotation path)
-              bash /src/jotta-setup.sh --refresh-key -y </dev/null
+              refresh_output="$(bash /src/jotta-setup.sh --refresh-key -y </dev/null 2>&1)"
+              echo "$refresh_output"
+              # On rpm-based images the old key must really be purged.
+              if ! command -v apt-get >/dev/null; then
+                echo "$refresh_output" | grep -q "Removing old key"
+              fi
 
               # Uninstall and verify removal
               bash /src/jotta-uninstall.sh -y </dev/null
-              ! command -v jotta-cli
+              # Not "! command -v": set -e ignores a negated command, so that
+              # form only fails the job while it is the very last line.
+              if command -v jotta-cli; then
+                echo "jotta-cli is still installed after uninstall" >&2
+                exit 1
+              fi
             '
