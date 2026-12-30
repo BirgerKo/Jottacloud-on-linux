@@ -23,6 +23,7 @@ ASSUME_YES=0
 DRY_RUN=0
 REMOVE_SYNC_FOLDER=0
 DO_LOGOUT=0
+FAILED=0
 
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
@@ -62,6 +63,7 @@ priv() {
 # ---------------------------------------------------------------------------
 PKGFAMILY=""
 INVOKING_USER=""
+USER_HOME=""     # invoking user's home directory (not /root under sudo)
 
 detect() {
   local id="" id_like=""
@@ -86,6 +88,10 @@ detect() {
     fi
   fi
   INVOKING_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+  # jotta-setup.sh writes completion and bookmarks to the invoking user's
+  # home; under sudo $HOME can be /root, so resolve it the same way here.
+  USER_HOME="$(getent passwd "$INVOKING_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [[ -n "$USER_HOME" && -d "$USER_HOME" ]] || USER_HOME="$HOME"
   log "Detected: family=$PKGFAMILY user=$INVOKING_USER (euid=$EUID)"
 }
 
@@ -133,7 +139,8 @@ disable_linger() {
 # ----------------------------------------------------------------------------
 do_logout() {
   if ! is_installed; then return 0; fi
-  if [[ $DO_LOGOUT -eq 1 ]] || confirm "Log out (jotta-cli logout — resets credentials and stops backups)?"; then
+  # -y must not reset credentials on its own: under -y only --logout does.
+  if [[ $DO_LOGOUT -eq 1 ]] || { [[ $ASSUME_YES -eq 0 ]] && confirm "Log out (jotta-cli logout — resets credentials and stops backups)?"; }; then
     run jotta-cli logout
     log "Credentials reset on this device. Cloud data is untouched."
   fi
@@ -146,9 +153,9 @@ remove_completion() {
   local rcfile shell
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
-    bash) rcfile="$HOME/.bashrc" ;;
-    zsh)  rcfile="$HOME/.zshrc" ;;
-    fish) rcfile="$HOME/.config/fish/config.fish" ;;
+    bash) rcfile="$USER_HOME/.bashrc" ;;
+    zsh)  rcfile="$USER_HOME/.zshrc" ;;
+    fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
     *)  warn "Unknown shell '$shell'; check rc files manually for completion lines"; return 0 ;;
   esac
   if [[ ! -f "$rcfile" ]]; then return 0; fi
@@ -169,7 +176,7 @@ remove_completion() {
 # Step 5: remove file-manager bookmark
 # ---------------------------------------------------------------------------
 remove_bookmark() {
-  local bookmarks="$HOME/.config/gtk-3.0/bookmarks"
+  local bookmarks="$USER_HOME/.config/gtk-3.0/bookmarks"
   [[ -f "$bookmarks" ]] || return 0
   if grep -q "Jottacloud" "$bookmarks" 2>/dev/null; then
     if confirm "Remove the 'Jottacloud' file-manager bookmark?"; then
@@ -208,17 +215,24 @@ uninstall_package() {
       priv zypper --non-interactive remove jotta-cli
       ;;
     arch)
-      local h
+      local h found=0
       for h in yay paru trizen pikaur; do
-        if command -v "$h" >/dev/null 2>&1; then run "$h" -R jotta-cli; return 0; fi
+        if command -v "$h" >/dev/null 2>&1; then run "$h" -R jotta-cli; found=1; break; fi
       done
-      warn "No AUR helper found; remove manually: pacman -R jotta-cli"
+      [[ $found -eq 1 ]] || warn "No AUR helper found; remove manually: pacman -R jotta-cli"
       ;;
     fallback)
       warn "Binary install; remove manually: rm -f /usr/local/bin/jotta-cli /usr/local/bin/jottad"
       priv rm -f /usr/local/bin/jotta-cli /usr/local/bin/jottad
       ;;
   esac
+  # run/priv swallow command errors, so verify the result ourselves.
+  hash -r
+  if [[ $DRY_RUN -ne 1 ]] && is_installed; then
+    err "jotta-cli is still installed; see the package manager output above."
+    FAILED=1
+    return 1
+  fi
   log "Package removed"
 }
 
@@ -284,6 +298,10 @@ remove_sync_folder() {
     fi
     return 0
   fi
+  if [[ $REMOVE_SYNC_FOLDER -ne 1 ]]; then
+    log "Local folder kept at $root (pass --remove-sync to request deletion)"
+    return 0
+  fi
   if [[ ! -d "$root" ]]; then
     warn "No such folder: $root"
     return 0
@@ -309,11 +327,12 @@ $PROGNAME — reverse everything jotta-setup.sh did
 
 Usage:
   $PROGNAME                    interactive uninstall
-  $PROGNAME --sync-root PATH   also reset/remove the sync folder at PATH
+  $PROGNAME --sync-root PATH   the local sync folder that --remove-sync refers to
   $PROGNAME --logout           also run jotta-cli logout (reset credentials)
-  $PROGNAME --remove-sync      request deletion of the local sync folder
+  $PROGNAME --remove-sync      request deletion of the folder given by --sync-root
                                (a typed 'yes' confirmation is still required)
-  $PROGNAME -y | --yes         accept all non-destructive defaults
+  $PROGNAME -y | --yes         answer yes to every step except logout and
+                               folder deletion (those need their own flags)
   $PROGNAME -n | --dry-run     print commands instead of executing
   $PROGNAME -h | --help        this help
 
@@ -328,7 +347,9 @@ main() {
   local sync_root=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --sync-root)   sync_root="$2"; shift ;;
+      --sync-root)
+        [[ $# -ge 2 ]] || { err "--sync-root needs a PATH"; usage; exit 1; }
+        sync_root="$2"; shift ;;
       --logout)      DO_LOGOUT=1 ;;
       --remove-sync) REMOVE_SYNC_FOLDER=1 ;;
       -y|--yes)      ASSUME_YES=1 ;;
@@ -359,6 +380,11 @@ main() {
   uninstall_package || true
   remove_repo_config
   remove_sync_folder "$sync_root"
+
+  if [[ $FAILED -eq 1 ]]; then
+    err "Uninstall finished with errors; see the messages above."
+    exit 1
+  fi
 
   cat <<'EOF'
 
