@@ -212,7 +212,7 @@ purge_rpm_keys() {
   while IFS= read -r k; do
     [[ -n "$k" ]] && oldkeys+=("$k")
   done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null \
-             | grep -i jotta | awk '{print $1}')
+             | grep -i jotta | cut -d' ' -f1)
   [[ ${#oldkeys[@]} -gt 0 ]] || return 0
   for k in "${oldkeys[@]}"; do
     log "Removing old key $k"

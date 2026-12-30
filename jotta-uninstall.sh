@@ -254,14 +254,14 @@ remove_repo_config() {
       priv rm -f /etc/yum.repos.d/jotta-cli.repo /etc/yum.repos.d/JottaCLI.repo
       # purge imported keys
       local oldkeys k
-      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | awk '{print $1}' || true)"
+      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | cut -d' ' -f1 || true)"
       for k in $oldkeys; do priv rpm -e "$k"; done
       ;;
     suse)
       priv zypper --non-interactive removerepo jotta-cli || true
       priv rm -f /etc/zypp/repos.d/jotta-cli.repo
       local oldkeys k
-      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | awk '{print $1}' || true)"
+      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | cut -d' ' -f1 || true)"
       for k in $oldkeys; do priv rpm -e "$k"; done
       ;;
     arch)
