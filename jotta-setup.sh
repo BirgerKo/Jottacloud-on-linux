@@ -64,20 +64,45 @@ run() {  # run a command, respecting DRY_RUN
   fi
 }
 
-run_shell() {  # run_shell "command string" (needed for pipes/redirects)
-  if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m %s\n' "$*"
-  else
-    bash -c "$*"
-  fi
-}
-
 priv() {  # prefix with sudo when needed
   if [[ $EUID -eq 0 ]]; then
     run "$@"
   else
     run $SUDO "$@"
   fi
+}
+
+write_priv_file() {  # write_priv_file <path> — content on stdin, written as root
+  local path="$1"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    cat >/dev/null
+    printf '\033[1;36m[DRY-RUN]\033[0m write %s\n' "$path"
+    return 0
+  fi
+  priv tee "$path" >/dev/null
+}
+
+# Files and folders this script creates in the user's home must belong to
+# the user, also when the script runs under sudo.
+own_by_user() {  # own_by_user <path>...
+  [[ $EUID -eq 0 && "$INVOKING_USER" != "root" ]] || return 0
+  chown "$INVOKING_USER:" "$@"
+}
+
+make_user_dir() {  # make_user_dir <dir> — like mkdir -p, owned by the user
+  local dir="$1"
+  [[ -d "$dir" ]] && return 0
+  make_user_dir "$(dirname "$dir")"
+  mkdir "$dir"
+  own_by_user "$dir"
+}
+
+make_user_file() {  # make_user_file <file> — create it empty if missing
+  local file="$1"
+  [[ -e "$file" ]] && return 0
+  make_user_dir "$(dirname "$file")"
+  : > "$file"
+  own_by_user "$file"
 }
 
 require_cmd() {
@@ -174,14 +199,15 @@ show_environment() {
 # ---------------------------------------------------------------------------
 install_deb() {
   log "Installing jotta-cli from the official Jottacloud apt repository"
-  require_cmd curl
+  log "Refreshing package index"
+  priv apt-get update
   log "Installing dependencies (curl apt-transport-https ca-certificates)"
   priv apt-get install -y curl apt-transport-https ca-certificates
   log "Obtaining the repository signing key"
   priv curl -fsSL "$REPO_GPG" -o /usr/share/keyrings/jotta.gpg
   log "Adding repository to apt sources"
   echo "deb [signed-by=/usr/share/keyrings/jotta.gpg] $REPO_HOST/debian debian main" \
-    | priv tee /etc/apt/sources.list.d/jotta-cli.list >/dev/null
+    | write_priv_file /etc/apt/sources.list.d/jotta-cli.list
   log "Refreshing package index"
   priv apt-get update
   log "Installing jotta-cli"
@@ -192,7 +218,7 @@ refresh_deb_key() {
   log "Refreshing the Jottacloud GPG key (fixes expired-key warnings)"
   priv curl -fsSL "$REPO_GPG" -o /usr/share/keyrings/jotta.gpg
   echo "deb [signed-by=/usr/share/keyrings/jotta.gpg] $REPO_HOST/debian debian main" \
-    | priv tee /etc/apt/sources.list.d/jotta-cli.list >/dev/null
+    | write_priv_file /etc/apt/sources.list.d/jotta-cli.list
   priv apt-get update
 }
 
@@ -202,13 +228,17 @@ refresh_deb_key() {
 # jotta.gpg is binary; rpm --import needs ASCII armor, so we convert via GPG.
 # ---------------------------------------------------------------------------
 
-# Remove all Jotta GPG keys from the rpm database.
+# Remove all Jotta GPG keys from the rpm database. The key is recognised by
+# its summary (the owner name); the package name holds only the key id.
 purge_rpm_keys() {
   local oldkeys=() k
   while IFS= read -r k; do
     [[ -n "$k" ]] && oldkeys+=("$k")
-  done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | grep -i jotta)
+  done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null \
+             | grep -i jotta | cut -d' ' -f1)
+  [[ ${#oldkeys[@]} -gt 0 ]] || return 0
   for k in "${oldkeys[@]}"; do
+    log "Removing old key $k"
     priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
   done
 }
@@ -258,7 +288,7 @@ EOF
 write_rpm_repo() { # write_rpm_repo <dir>
   local dir="$1"
   priv mkdir -p "$dir"
-  rpm_repo_file | priv tee "$dir/jotta-cli.repo" >/dev/null
+  rpm_repo_file | write_priv_file "$dir/jotta-cli.repo"
 }
 
 # ---------------------------------------------------------------------------
@@ -517,8 +547,94 @@ enable_boot_start() {
   echo "    See: https://wiki.archlinux.org/title/systemd/User#Automatic_start-up_of_systemd_user_instances"
 }
 
+# ---------------------------------------------------------------------------
+# Shell completion helpers
+# Earlier versions appended the whole output of 'jotta-cli completion' to the
+# rc file; now it is one marked line. These helpers are identical in
+# jotta-setup.sh and jotta-uninstall.sh.
+# ---------------------------------------------------------------------------
+STRIPPED_BLOCKS=0
+
+# Print <file> without any exact, contiguous copy of the lines in <blockfile>.
+# Sets STRIPPED_BLOCKS to the number of copies left out.
+strip_block() {  # strip_block <file> <blockfile>
+  local file="$1" blockfile="$2" i=0 j n m
+  local -a lines block
+  STRIPPED_BLOCKS=0
+  mapfile -t lines < "$file"
+  mapfile -t block < "$blockfile"
+  n=${#lines[@]}
+  m=${#block[@]}
+  while (( i < n )); do
+    if (( m > 0 && i + m <= n )) && [[ "${lines[i]}" == "${block[0]}" ]]; then
+      j=1
+      while (( j < m )) && [[ "${lines[i+j]}" == "${block[j]}" ]]; do j=$((j+1)); done
+      if (( j == m )); then
+        i=$((i+m))
+        STRIPPED_BLOCKS=$((STRIPPED_BLOCKS+1))
+        continue
+      fi
+    fi
+    printf '%s\n' "${lines[i]}"
+    i=$((i+1))
+  done
+}
+
+# The one line that jotta-setup.sh adds to the rc file to load completion.
+# jotta-uninstall.sh removes exactly this line and nothing else.
+completion_line() {  # completion_line <shell>
+  local marker="# added by jotta-setup"
+  case "$1" in
+    bash|zsh) echo "command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion $1)  $marker" ;;
+    fish)     echo "command -q jotta-cli; and jotta-cli completion fish | source  $marker" ;;
+    *)        return 1 ;;
+  esac
+}
+
+# First line of the script that 'jotta-cli completion <shell>' generates.
+legacy_completion_pattern() {  # legacy_completion_pattern <shell>
+  case "$1" in
+    bash) echo '^# bash completion( V2)? for jotta-cli' ;;
+    zsh)  echo '^#compdef jotta-cli' ;;
+    fish) echo '^# fish completion for jotta-cli' ;;
+    *)    return 1 ;;
+  esac
+}
+
+has_legacy_completion() {  # has_legacy_completion <shell> <rcfile>
+  local pattern
+  pattern="$(legacy_completion_pattern "$1")" || return 1
+  grep -qE -- "$pattern" "$2" 2>/dev/null
+}
+
+# Remove old generated completion blocks from <rcfile>, in place. Only exact
+# copies of what the installed jotta-cli generates are removed; anything else
+# is left alone and reported, so no unrelated line is ever deleted.
+strip_legacy_completion() {  # strip_legacy_completion <shell> <rcfile>
+  local shell="$1" rcfile="$2" blockfile tmp
+  STRIPPED_BLOCKS=0
+  has_legacy_completion "$shell" "$rcfile" || return 0
+  blockfile="$(mktemp)"
+  tmp="$(mktemp)"
+  if is_installed; then
+    jotta-cli completion "$shell" > "$blockfile" 2>/dev/null || : > "$blockfile"
+  fi
+  strip_block "$rcfile" "$blockfile" > "$tmp"
+  if (( STRIPPED_BLOCKS > 0 )); then
+    # Writing into the existing file keeps its owner and permissions.
+    cat "$tmp" > "$rcfile"
+    log "Removed $STRIPPED_BLOCKS old generated completion block(s) from $rcfile"
+  fi
+  rm -f "$blockfile" "$tmp"
+  if has_legacy_completion "$shell" "$rcfile"; then
+    warn "An old generated completion block is still in $rcfile."
+    warn "It does not match what this jotta-cli version generates; remove it by hand."
+  fi
+}
+
 enable_shell_completion() {
-  local shell rcfile
+  # Adds one marked line that loads the completion at shell start-up.
+  local shell rcfile line
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
     bash) rcfile="$USER_HOME/.bashrc" ;;
@@ -526,14 +642,30 @@ enable_shell_completion() {
     fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
     *)    warn "Shell completion not supported for shell: $shell"; return 0 ;;
   esac
+  line="$(completion_line "$shell")"
   confirm "Install shell completion for $shell?" || return 0
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m jotta-cli completion %s >> %s\n' "$shell" "$rcfile"
+    printf '\033[1;36m[DRY-RUN]\033[0m append to %s: %s\n' "$rcfile" "$line"
     return 0
   fi
   if ! is_installed; then err "jotta-cli not installed."; return 1; fi
-  jotta-cli completion "$shell" >> "$rcfile"
-  log "Completion appended to $rcfile (takes effect in new shells)."
+  if has_legacy_completion "$shell" "$rcfile"; then
+    cp -p "$rcfile" "$rcfile.jotta-setup.bak"
+    log "Replacing the old generated completion (backup: $rcfile.jotta-setup.bak)"
+    strip_legacy_completion "$shell" "$rcfile"
+    if has_legacy_completion "$shell" "$rcfile"; then
+      # Adding the new line now would leave two completions active.
+      err "Completion not set up: remove the old block from $rcfile first, then run: $PROGNAME --completion"
+      return 1
+    fi
+  fi
+  if grep -qxF -- "$line" "$rcfile" 2>/dev/null; then
+    log "Completion already set up in $rcfile."
+    return 0
+  fi
+  make_user_file "$rcfile"
+  printf '%s\n' "$line" >> "$rcfile"
+  log "Completion added to $rcfile (takes effect in new shells)."
 }
 
 # ---------------------------------------------------------------------------
@@ -611,10 +743,15 @@ add_backup_folder() {
   fi
   [[ -n "$folder" && -d "$folder" ]] || { err "Not an existing directory: $folder"; return 1; }
   if ! run jotta-cli add "$folder"; then
+    err "jotta-cli add failed for: $folder"
     if getent group jottad >/dev/null 2>&1; then
-      warn "The add command failed — this is usually a permissions problem."
-      confirm "Run the permissions fix for this folder now?" && fix_permissions "$folder"
+      warn "This is usually a permissions problem."
+      if confirm "Run the permissions fix for this folder now?"; then
+        fix_permissions "$folder" || true
+        warn "Then add the folder again: $PROGNAME --backup $folder"
+      fi
     fi
+    return 1
   fi
   log "Backup folder added. Trigger an initial scan with: jotta-cli scan"
 }
@@ -704,7 +841,7 @@ add_filemanager_bookmark() {
     return 0
   fi
   if ! grep -qF "file://$path" "$bookmarks" 2>/dev/null; then
-    mkdir -p "$(dirname "$bookmarks")"
+    make_user_file "$bookmarks"
     echo "file://$path $name" >> "$bookmarks"
     log "Added file-manager bookmark: $name (GTK-based file managers)"
   fi
@@ -744,6 +881,7 @@ Usage:
   $PROGNAME --sync ROOT     set up the sync folder at ROOT and start sync
   $PROGNAME --backup DIR    add DIR to continuous backup
   $PROGNAME --linger        enable jottad start at boot (systemd lingering)
+  $PROGNAME --completion    set up shell completion for jotta-cli
   $PROGNAME --fix-perms DIR fix group permissions for jottad on DIR
   $PROGNAME --status        show status, logs and recent sync activity
   $PROGNAME --uninstall     remove the package and (optionally) repo config
@@ -773,6 +911,7 @@ main() {
     shift
   done
   [[ -n "$mode" ]] || mode="menu"
+  if [[ "$mode" == "--help" ]]; then usage; exit 0; fi
 
   case "$mode" in
     --sync|--backup|--fix-perms)
@@ -792,11 +931,11 @@ main() {
     --sync)          setup_sync_folder ;;
     --backup)        add_backup_folder ;;
     --linger)        enable_boot_start ;;
+    --completion)    enable_shell_completion ;;
     --fix-perms)     fix_permissions "" ;;
     --status)        show_status ;;
     --uninstall)     uninstall_cli ;;
     --refresh-key)   refresh_repo_key ;;
-    -h|--help)       usage ;;
     menu)
       cat <<'MENU'
 

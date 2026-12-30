@@ -22,7 +22,7 @@ jobs:
       - name: Syntax check (bash -n)
         run: |
           fail=0
-          for script in jotta-setup.sh jotta-uninstall.sh; do
+          for script in jotta-setup.sh jotta-uninstall.sh tests/*.sh; do
             if [[ ! -f "$script" ]]; then
               echo "::error::Missing file: $script"
               fail=1
@@ -40,7 +40,7 @@ jobs:
       - name: Executable bit check
         run: |
           fail=0
-          for script in jotta-setup.sh jotta-uninstall.sh; do
+          for script in jotta-setup.sh jotta-uninstall.sh tests/*.sh; do
             if [[ -x "$script" ]]; then
               echo "OK: $script is executable"
             else
@@ -57,10 +57,13 @@ jobs:
           ./jotta-setup.sh --dry-run --install -y </dev/null >/dev/null
           echo "OK: dry-run modes exit cleanly"
 
+      - name: Dry-run behaviour checks
+        run: ./tests/dry-run-checks.sh
+
       - name: ShellCheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck >/dev/null
-          shellcheck jotta-setup.sh jotta-uninstall.sh
+          shellcheck jotta-setup.sh jotta-uninstall.sh tests/*.sh
 
   install:
     name: Install on ${{ matrix.name }}
@@ -87,28 +90,4 @@ jobs:
             -v "$PWD:/src:ro" \
             -w /src \
             ${{ matrix.image }} \
-            bash -eu -o pipefail -c '
-              if command -v apt-get >/dev/null; then
-                apt-get update -qq && apt-get install -y -qq curl gpg ca-certificates
-              elif command -v dnf >/dev/null; then
-                dnf install -y curl gnupg2 ca-certificates
-              elif command -v zypper >/dev/null; then
-                zypper --non-interactive install -y curl gpg2 ca-certificates
-              fi
-
-              # Install
-              bash /src/jotta-setup.sh --install -y </dev/null
-              # jotta-cli version prints the version then tries to connect to
-              # jottad (not running in container) and exits non-zero. Capture
-              # output first, then verify the version string is present.
-              version_output="$(jotta-cli version 2>&1 || true)"
-              echo "$version_output"
-              echo "$version_output" | grep -q "jotta-cli version"
-
-              # Refresh GPG key (exercise key rotation path)
-              bash /src/jotta-setup.sh --refresh-key -y </dev/null
-
-              # Uninstall and verify removal
-              bash /src/jotta-uninstall.sh -y </dev/null
-              ! command -v jotta-cli
-            '
+            bash /src/tests/container-lifecycle.sh

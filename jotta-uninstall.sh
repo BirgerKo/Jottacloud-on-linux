@@ -23,6 +23,7 @@ ASSUME_YES=0
 DRY_RUN=0
 REMOVE_SYNC_FOLDER=0
 DO_LOGOUT=0
+FAILED=0
 
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
@@ -62,6 +63,7 @@ priv() {
 # ---------------------------------------------------------------------------
 PKGFAMILY=""
 INVOKING_USER=""
+USER_HOME=""     # invoking user's home directory (not /root under sudo)
 
 detect() {
   local id="" id_like=""
@@ -86,6 +88,10 @@ detect() {
     fi
   fi
   INVOKING_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+  # jotta-setup.sh writes completion and bookmarks to the invoking user's
+  # home; under sudo $HOME can be /root, so resolve it the same way here.
+  USER_HOME="$(getent passwd "$INVOKING_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [[ -n "$USER_HOME" && -d "$USER_HOME" ]] || USER_HOME="$HOME"
   log "Detected: family=$PKGFAMILY user=$INVOKING_USER (euid=$EUID)"
 }
 
@@ -133,9 +139,95 @@ disable_linger() {
 # ----------------------------------------------------------------------------
 do_logout() {
   if ! is_installed; then return 0; fi
-  if [[ $DO_LOGOUT -eq 1 ]] || confirm "Log out (jotta-cli logout — resets credentials and stops backups)?"; then
+  # -y must not reset credentials on its own: under -y only --logout does.
+  if [[ $DO_LOGOUT -eq 1 ]] || { [[ $ASSUME_YES -eq 0 ]] && confirm "Log out (jotta-cli logout — resets credentials and stops backups)?"; }; then
     run jotta-cli logout
     log "Credentials reset on this device. Cloud data is untouched."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Shell completion helpers
+# Earlier versions appended the whole output of 'jotta-cli completion' to the
+# rc file; now it is one marked line. These helpers are identical in
+# jotta-setup.sh and jotta-uninstall.sh.
+# ---------------------------------------------------------------------------
+STRIPPED_BLOCKS=0
+
+# Print <file> without any exact, contiguous copy of the lines in <blockfile>.
+# Sets STRIPPED_BLOCKS to the number of copies left out.
+strip_block() {  # strip_block <file> <blockfile>
+  local file="$1" blockfile="$2" i=0 j n m
+  local -a lines block
+  STRIPPED_BLOCKS=0
+  mapfile -t lines < "$file"
+  mapfile -t block < "$blockfile"
+  n=${#lines[@]}
+  m=${#block[@]}
+  while (( i < n )); do
+    if (( m > 0 && i + m <= n )) && [[ "${lines[i]}" == "${block[0]}" ]]; then
+      j=1
+      while (( j < m )) && [[ "${lines[i+j]}" == "${block[j]}" ]]; do j=$((j+1)); done
+      if (( j == m )); then
+        i=$((i+m))
+        STRIPPED_BLOCKS=$((STRIPPED_BLOCKS+1))
+        continue
+      fi
+    fi
+    printf '%s\n' "${lines[i]}"
+    i=$((i+1))
+  done
+}
+
+# The one line that jotta-setup.sh adds to the rc file to load completion.
+# jotta-uninstall.sh removes exactly this line and nothing else.
+completion_line() {  # completion_line <shell>
+  local marker="# added by jotta-setup"
+  case "$1" in
+    bash|zsh) echo "command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion $1)  $marker" ;;
+    fish)     echo "command -q jotta-cli; and jotta-cli completion fish | source  $marker" ;;
+    *)        return 1 ;;
+  esac
+}
+
+# First line of the script that 'jotta-cli completion <shell>' generates.
+legacy_completion_pattern() {  # legacy_completion_pattern <shell>
+  case "$1" in
+    bash) echo '^# bash completion( V2)? for jotta-cli' ;;
+    zsh)  echo '^#compdef jotta-cli' ;;
+    fish) echo '^# fish completion for jotta-cli' ;;
+    *)    return 1 ;;
+  esac
+}
+
+has_legacy_completion() {  # has_legacy_completion <shell> <rcfile>
+  local pattern
+  pattern="$(legacy_completion_pattern "$1")" || return 1
+  grep -qE -- "$pattern" "$2" 2>/dev/null
+}
+
+# Remove old generated completion blocks from <rcfile>, in place. Only exact
+# copies of what the installed jotta-cli generates are removed; anything else
+# is left alone and reported, so no unrelated line is ever deleted.
+strip_legacy_completion() {  # strip_legacy_completion <shell> <rcfile>
+  local shell="$1" rcfile="$2" blockfile tmp
+  STRIPPED_BLOCKS=0
+  has_legacy_completion "$shell" "$rcfile" || return 0
+  blockfile="$(mktemp)"
+  tmp="$(mktemp)"
+  if is_installed; then
+    jotta-cli completion "$shell" > "$blockfile" 2>/dev/null || : > "$blockfile"
+  fi
+  strip_block "$rcfile" "$blockfile" > "$tmp"
+  if (( STRIPPED_BLOCKS > 0 )); then
+    # Writing into the existing file keeps its owner and permissions.
+    cat "$tmp" > "$rcfile"
+    log "Removed $STRIPPED_BLOCKS old generated completion block(s) from $rcfile"
+  fi
+  rm -f "$blockfile" "$tmp"
+  if has_legacy_completion "$shell" "$rcfile"; then
+    warn "An old generated completion block is still in $rcfile."
+    warn "It does not match what this jotta-cli version generates; remove it by hand."
   fi
 }
 
@@ -143,33 +235,46 @@ do_logout() {
 # Step 4: remove shell completion lines
 # ---------------------------------------------------------------------------
 remove_completion() {
-  local rcfile shell
+  local rcfile shell line tmp rc has_line=0 has_legacy=0
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
-    bash) rcfile="$HOME/.bashrc" ;;
-    zsh)  rcfile="$HOME/.zshrc" ;;
-    fish) rcfile="$HOME/.config/fish/config.fish" ;;
+    bash) rcfile="$USER_HOME/.bashrc" ;;
+    zsh)  rcfile="$USER_HOME/.zshrc" ;;
+    fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
     *)  warn "Unknown shell '$shell'; check rc files manually for completion lines"; return 0 ;;
   esac
-  if [[ ! -f "$rcfile" ]]; then return 0; fi
-  if grep -q "jotta-cli completion" "$rcfile" 2>/dev/null; then
-    if confirm "Remove jotta-cli shell completion from $rcfile?"; then
-      if [[ $DRY_RUN -eq 1 ]]; then
-        printf '\033[1;36m[DRY-RUN]\033[0m sed -i /jotta-cli completion/d %s (backup kept)\n' "$rcfile"
-      else
-        cp "$rcfile" "$rcfile.jotta-uninstall.bak"
-        sed -i '/jotta-cli completion/d' "$rcfile"
-        log "Removed completion lines (backup: $rcfile.jotta-uninstall.bak)"
-      fi
-    fi
+  [[ -f "$rcfile" ]] || return 0
+  line="$(completion_line "$shell")"
+  grep -qxF -- "$line" "$rcfile" 2>/dev/null && has_line=1
+  has_legacy_completion "$shell" "$rcfile" && has_legacy=1
+  [[ $has_line -eq 1 || $has_legacy -eq 1 ]] || return 0
+  confirm "Remove jotta-cli shell completion from $rcfile?" || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m remove jotta-cli completion from %s (backup kept)\n' "$rcfile"
+    return 0
   fi
+  # cp -p and in-place edits keep the file's owner, also under sudo.
+  cp -p "$rcfile" "$rcfile.jotta-uninstall.bak"
+  strip_legacy_completion "$shell" "$rcfile"
+  # Drop only the exact line that setup added; any other line that mentions
+  # jotta-cli is the user's own.
+  tmp="$(mktemp)"
+  rc=0
+  grep -vxF -- "$line" "$rcfile" > "$tmp" || rc=$?
+  if [[ $rc -gt 1 ]]; then
+    rm -f "$tmp"
+    return "$rc"
+  fi
+  cat "$tmp" > "$rcfile"
+  rm -f "$tmp"
+  log "Removed completion (backup: $rcfile.jotta-uninstall.bak)"
 }
 
 # ---------------------------------------------------------------------------
 # Step 5: remove file-manager bookmark
 # ---------------------------------------------------------------------------
 remove_bookmark() {
-  local bookmarks="$HOME/.config/gtk-3.0/bookmarks"
+  local bookmarks="$USER_HOME/.config/gtk-3.0/bookmarks"
   [[ -f "$bookmarks" ]] || return 0
   if grep -q "Jottacloud" "$bookmarks" 2>/dev/null; then
     if confirm "Remove the 'Jottacloud' file-manager bookmark?"; then
@@ -208,17 +313,24 @@ uninstall_package() {
       priv zypper --non-interactive remove jotta-cli
       ;;
     arch)
-      local h
+      local h found=0
       for h in yay paru trizen pikaur; do
-        if command -v "$h" >/dev/null 2>&1; then run "$h" -R jotta-cli; return 0; fi
+        if command -v "$h" >/dev/null 2>&1; then run "$h" -R jotta-cli; found=1; break; fi
       done
-      warn "No AUR helper found; remove manually: pacman -R jotta-cli"
+      [[ $found -eq 1 ]] || warn "No AUR helper found; remove manually: pacman -R jotta-cli"
       ;;
     fallback)
       warn "Binary install; remove manually: rm -f /usr/local/bin/jotta-cli /usr/local/bin/jottad"
       priv rm -f /usr/local/bin/jotta-cli /usr/local/bin/jottad
       ;;
   esac
+  # run/priv swallow command errors, so verify the result ourselves.
+  hash -r
+  if [[ $DRY_RUN -ne 1 ]] && is_installed; then
+    err "jotta-cli is still installed; see the package manager output above."
+    FAILED=1
+    return 1
+  fi
   log "Package removed"
 }
 
@@ -240,14 +352,14 @@ remove_repo_config() {
       priv rm -f /etc/yum.repos.d/jotta-cli.repo /etc/yum.repos.d/JottaCLI.repo
       # purge imported keys
       local oldkeys k
-      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | awk '{print $1}' || true)"
+      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | cut -d' ' -f1 || true)"
       for k in $oldkeys; do priv rpm -e "$k"; done
       ;;
     suse)
       priv zypper --non-interactive removerepo jotta-cli || true
       priv rm -f /etc/zypp/repos.d/jotta-cli.repo
       local oldkeys k
-      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | awk '{print $1}' || true)"
+      oldkeys="$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null | grep -i jotta | cut -d' ' -f1 || true)"
       for k in $oldkeys; do priv rpm -e "$k"; done
       ;;
     arch)
@@ -284,6 +396,10 @@ remove_sync_folder() {
     fi
     return 0
   fi
+  if [[ $REMOVE_SYNC_FOLDER -ne 1 ]]; then
+    log "Local folder kept at $root (pass --remove-sync to request deletion)"
+    return 0
+  fi
   if [[ ! -d "$root" ]]; then
     warn "No such folder: $root"
     return 0
@@ -309,11 +425,12 @@ $PROGNAME — reverse everything jotta-setup.sh did
 
 Usage:
   $PROGNAME                    interactive uninstall
-  $PROGNAME --sync-root PATH   also reset/remove the sync folder at PATH
+  $PROGNAME --sync-root PATH   the local sync folder that --remove-sync refers to
   $PROGNAME --logout           also run jotta-cli logout (reset credentials)
-  $PROGNAME --remove-sync      request deletion of the local sync folder
+  $PROGNAME --remove-sync      request deletion of the folder given by --sync-root
                                (a typed 'yes' confirmation is still required)
-  $PROGNAME -y | --yes         accept all non-destructive defaults
+  $PROGNAME -y | --yes         answer yes to every step except logout and
+                               folder deletion (those need their own flags)
   $PROGNAME -n | --dry-run     print commands instead of executing
   $PROGNAME -h | --help        this help
 
@@ -328,7 +445,9 @@ main() {
   local sync_root=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --sync-root)   sync_root="$2"; shift ;;
+      --sync-root)
+        [[ $# -ge 2 ]] || { err "--sync-root needs a PATH"; usage; exit 1; }
+        sync_root="$2"; shift ;;
       --logout)      DO_LOGOUT=1 ;;
       --remove-sync) REMOVE_SYNC_FOLDER=1 ;;
       -y|--yes)      ASSUME_YES=1 ;;
@@ -359,6 +478,11 @@ main() {
   uninstall_package || true
   remove_repo_config
   remove_sync_folder "$sync_root"
+
+  if [[ $FAILED -eq 1 ]]; then
+    err "Uninstall finished with errors; see the messages above."
+    exit 1
+  fi
 
   cat <<'EOF'
 
