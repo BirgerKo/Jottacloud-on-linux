@@ -64,20 +64,22 @@ run() {  # run a command, respecting DRY_RUN
   fi
 }
 
-run_shell() {  # run_shell "command string" (needed for pipes/redirects)
-  if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m %s\n' "$*"
-  else
-    bash -c "$*"
-  fi
-}
-
 priv() {  # prefix with sudo when needed
   if [[ $EUID -eq 0 ]]; then
     run "$@"
   else
     run $SUDO "$@"
   fi
+}
+
+write_priv_file() {  # write_priv_file <path> — content on stdin, written as root
+  local path="$1"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    cat >/dev/null
+    printf '\033[1;36m[DRY-RUN]\033[0m write %s\n' "$path"
+    return 0
+  fi
+  priv tee "$path" >/dev/null
 }
 
 require_cmd() {
@@ -174,14 +176,15 @@ show_environment() {
 # ---------------------------------------------------------------------------
 install_deb() {
   log "Installing jotta-cli from the official Jottacloud apt repository"
-  require_cmd curl
+  log "Refreshing package index"
+  priv apt-get update
   log "Installing dependencies (curl apt-transport-https ca-certificates)"
   priv apt-get install -y curl apt-transport-https ca-certificates
   log "Obtaining the repository signing key"
   priv curl -fsSL "$REPO_GPG" -o /usr/share/keyrings/jotta.gpg
   log "Adding repository to apt sources"
   echo "deb [signed-by=/usr/share/keyrings/jotta.gpg] $REPO_HOST/debian debian main" \
-    | priv tee /etc/apt/sources.list.d/jotta-cli.list >/dev/null
+    | write_priv_file /etc/apt/sources.list.d/jotta-cli.list
   log "Refreshing package index"
   priv apt-get update
   log "Installing jotta-cli"
@@ -192,7 +195,7 @@ refresh_deb_key() {
   log "Refreshing the Jottacloud GPG key (fixes expired-key warnings)"
   priv curl -fsSL "$REPO_GPG" -o /usr/share/keyrings/jotta.gpg
   echo "deb [signed-by=/usr/share/keyrings/jotta.gpg] $REPO_HOST/debian debian main" \
-    | priv tee /etc/apt/sources.list.d/jotta-cli.list >/dev/null
+    | write_priv_file /etc/apt/sources.list.d/jotta-cli.list
   priv apt-get update
 }
 
@@ -202,13 +205,17 @@ refresh_deb_key() {
 # jotta.gpg is binary; rpm --import needs ASCII armor, so we convert via GPG.
 # ---------------------------------------------------------------------------
 
-# Remove all Jotta GPG keys from the rpm database.
+# Remove all Jotta GPG keys from the rpm database. The key is recognised by
+# its summary (the owner name); the package name holds only the key id.
 purge_rpm_keys() {
   local oldkeys=() k
   while IFS= read -r k; do
     [[ -n "$k" ]] && oldkeys+=("$k")
-  done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | grep -i jotta)
+  done < <(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' 2>/dev/null \
+             | grep -i jotta | awk '{print $1}')
+  [[ ${#oldkeys[@]} -gt 0 ]] || return 0
   for k in "${oldkeys[@]}"; do
+    log "Removing old key $k"
     priv rpm -e "$k" || warn "Could not remove old key $k (may not exist)"
   done
 }
@@ -258,7 +265,7 @@ EOF
 write_rpm_repo() { # write_rpm_repo <dir>
   local dir="$1"
   priv mkdir -p "$dir"
-  rpm_repo_file | priv tee "$dir/jotta-cli.repo" >/dev/null
+  rpm_repo_file | write_priv_file "$dir/jotta-cli.repo"
 }
 
 # ---------------------------------------------------------------------------
@@ -518,22 +525,32 @@ enable_boot_start() {
 }
 
 enable_shell_completion() {
-  local shell rcfile
+  # One marked line that loads the completion at shell start-up. It contains
+  # "jotta-cli completion", which is what jotta-uninstall.sh removes.
+  local shell rcfile line marker="# added by jotta-setup"
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
-    bash) rcfile="$USER_HOME/.bashrc" ;;
-    zsh)  rcfile="$USER_HOME/.zshrc" ;;
-    fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
+    bash) rcfile="$USER_HOME/.bashrc"
+          line="command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion bash)  $marker" ;;
+    zsh)  rcfile="$USER_HOME/.zshrc"
+          line="command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion zsh)  $marker" ;;
+    fish) rcfile="$USER_HOME/.config/fish/config.fish"
+          line="command -q jotta-cli; and jotta-cli completion fish | source  $marker" ;;
     *)    warn "Shell completion not supported for shell: $shell"; return 0 ;;
   esac
   confirm "Install shell completion for $shell?" || return 0
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '\033[1;36m[DRY-RUN]\033[0m jotta-cli completion %s >> %s\n' "$shell" "$rcfile"
+    printf '\033[1;36m[DRY-RUN]\033[0m append to %s: %s\n' "$rcfile" "$line"
     return 0
   fi
   if ! is_installed; then err "jotta-cli not installed."; return 1; fi
-  jotta-cli completion "$shell" >> "$rcfile"
-  log "Completion appended to $rcfile (takes effect in new shells)."
+  if grep -qF "$marker" "$rcfile" 2>/dev/null; then
+    log "Completion already set up in $rcfile."
+    return 0
+  fi
+  mkdir -p "$(dirname "$rcfile")"
+  printf '%s\n' "$line" >> "$rcfile"
+  log "Completion added to $rcfile (takes effect in new shells)."
 }
 
 # ---------------------------------------------------------------------------
@@ -611,10 +628,15 @@ add_backup_folder() {
   fi
   [[ -n "$folder" && -d "$folder" ]] || { err "Not an existing directory: $folder"; return 1; }
   if ! run jotta-cli add "$folder"; then
+    err "jotta-cli add failed for: $folder"
     if getent group jottad >/dev/null 2>&1; then
-      warn "The add command failed — this is usually a permissions problem."
-      confirm "Run the permissions fix for this folder now?" && fix_permissions "$folder"
+      warn "This is usually a permissions problem."
+      if confirm "Run the permissions fix for this folder now?"; then
+        fix_permissions "$folder" || true
+        warn "Then add the folder again: $PROGNAME --backup $folder"
+      fi
     fi
+    return 1
   fi
   log "Backup folder added. Trigger an initial scan with: jotta-cli scan"
 }
@@ -773,6 +795,7 @@ main() {
     shift
   done
   [[ -n "$mode" ]] || mode="menu"
+  if [[ "$mode" == "--help" ]]; then usage; exit 0; fi
 
   case "$mode" in
     --sync|--backup|--fix-perms)
@@ -796,7 +819,6 @@ main() {
     --status)        show_status ;;
     --uninstall)     uninstall_cli ;;
     --refresh-key)   refresh_repo_key ;;
-    -h|--help)       usage ;;
     menu)
       cat <<'MENU'
 
