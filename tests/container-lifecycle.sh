@@ -94,9 +94,29 @@ check "the user's own line is kept"            test "$(count "# a line of the us
 check "the rc file still belongs to the user"  test "$(owner "$rc")" = tester
 check "the setup backup belongs to the user"   test "$(owner "$rc.jotta-setup.bak")" = tester
 
-# An old block and no marked line: uninstall alone must clean it up.
+# A block from another jotta-cli version does not match what the installed
+# one generates. Setup must leave it alone and must not add a second completion.
 rm -f "$rc.jotta-setup.bak"
-jotta-cli completion bash >> "$rc"
+cp -p "$rc" "$rc.saved"
+sed -i '/# added by jotta-setup$/d' "$rc"
+printf '%s\n' "# bash completion V2 for jotta-cli (another version)" \
+  "__old_jotta_function() { :; }" >> "$rc"
+if as_tester "$SRC/jotta-setup.sh" --completion -y; then
+  echo "FAIL: setup succeeded although an unknown old block remains" >&2
+  exit 1
+fi
+check "setup stops when an unknown old block remains" true
+check "no completion line is added next to it"  test "$(count "# added by jotta-setup" "$rc")" -eq 0
+check "the unknown old block is left alone"     test "$(count "__old_jotta_function" "$rc")" -eq 1
+cat "$rc.saved" > "$rc"
+rm -f "$rc.saved" "$rc.jotta-setup.bak"
+
+# Before uninstall: an old block that uninstall must clean up, and a line of
+# the user's own that mentions jotta-cli completion and must survive.
+{
+  jotta-cli completion bash
+  echo "# my custom jotta-cli completion tweak"
+} >> "$rc"
 
 step "Uninstall"
 as_tester "$SRC/jotta-uninstall.sh" -y
@@ -105,7 +125,10 @@ if command -v jotta-cli; then
   echo "FAIL: jotta-cli is still installed after uninstall" >&2
   exit 1
 fi
-check "no completion is left in the rc file"   test "$(count "jotta-cli" "$rc")" -eq 0
+check "the completion line is removed"         test "$(count "# added by jotta-setup" "$rc")" -eq 0
+check "the old generated block is removed"     test "$(count "__start_jotta-cli" "$rc")" -eq 0
+check "the user's line about completion is kept" \
+  test "$(count "# my custom jotta-cli completion tweak" "$rc")" -eq 1
 check "the user's own line is kept"            test "$(count "# a line of the user's own" "$rc")" -eq 1
 check "the rc file still belongs to the user"  test "$(owner "$rc")" = tester
 check "the uninstall backup belongs to the user" test "$(owner "$rc.jotta-uninstall.bak")" = tester

@@ -548,9 +548,10 @@ enable_boot_start() {
 }
 
 # ---------------------------------------------------------------------------
-# Old generated completion blocks
+# Shell completion helpers
 # Earlier versions appended the whole output of 'jotta-cli completion' to the
-# rc file. These helpers are identical in jotta-setup.sh and jotta-uninstall.sh.
+# rc file; now it is one marked line. These helpers are identical in
+# jotta-setup.sh and jotta-uninstall.sh.
 # ---------------------------------------------------------------------------
 STRIPPED_BLOCKS=0
 
@@ -577,6 +578,17 @@ strip_block() {  # strip_block <file> <blockfile>
     printf '%s\n' "${lines[i]}"
     i=$((i+1))
   done
+}
+
+# The one line that jotta-setup.sh adds to the rc file to load completion.
+# jotta-uninstall.sh removes exactly this line and nothing else.
+completion_line() {  # completion_line <shell>
+  local marker="# added by jotta-setup"
+  case "$1" in
+    bash|zsh) echo "command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion $1)  $marker" ;;
+    fish)     echo "command -q jotta-cli; and jotta-cli completion fish | source  $marker" ;;
+    *)        return 1 ;;
+  esac
 }
 
 # First line of the script that 'jotta-cli completion <shell>' generates.
@@ -621,19 +633,16 @@ strip_legacy_completion() {  # strip_legacy_completion <shell> <rcfile>
 }
 
 enable_shell_completion() {
-  # One marked line that loads the completion at shell start-up. It contains
-  # "jotta-cli completion", which is what jotta-uninstall.sh removes.
-  local shell rcfile line marker="# added by jotta-setup"
+  # Adds one marked line that loads the completion at shell start-up.
+  local shell rcfile line
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
-    bash) rcfile="$USER_HOME/.bashrc"
-          line="command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion bash)  $marker" ;;
-    zsh)  rcfile="$USER_HOME/.zshrc"
-          line="command -v jotta-cli >/dev/null 2>&1 && source <(jotta-cli completion zsh)  $marker" ;;
-    fish) rcfile="$USER_HOME/.config/fish/config.fish"
-          line="command -q jotta-cli; and jotta-cli completion fish | source  $marker" ;;
+    bash) rcfile="$USER_HOME/.bashrc" ;;
+    zsh)  rcfile="$USER_HOME/.zshrc" ;;
+    fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
     *)    warn "Shell completion not supported for shell: $shell"; return 0 ;;
   esac
+  line="$(completion_line "$shell")"
   confirm "Install shell completion for $shell?" || return 0
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '\033[1;36m[DRY-RUN]\033[0m append to %s: %s\n' "$rcfile" "$line"
@@ -644,8 +653,13 @@ enable_shell_completion() {
     cp -p "$rcfile" "$rcfile.jotta-setup.bak"
     log "Replacing the old generated completion (backup: $rcfile.jotta-setup.bak)"
     strip_legacy_completion "$shell" "$rcfile"
+    if has_legacy_completion "$shell" "$rcfile"; then
+      # Adding the new line now would leave two completions active.
+      err "Completion not set up: remove the old block from $rcfile first, then run: $PROGNAME --completion"
+      return 1
+    fi
   fi
-  if grep -qF "$marker" "$rcfile" 2>/dev/null; then
+  if grep -qxF -- "$line" "$rcfile" 2>/dev/null; then
     log "Completion already set up in $rcfile."
     return 0
   fi
