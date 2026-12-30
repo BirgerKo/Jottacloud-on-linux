@@ -15,6 +15,7 @@ Based on the official documentation:
 | `jotta-setup.sh` | Install, login, sync/backup folder integration, helpers |
 | `jotta-uninstall.sh` | Fully reverse the setup (safe, guarded) |
 | `tests/dry-run-checks.sh` | Behaviour checks that need no network and change nothing (run in CI) |
+| `tests/container-lifecycle.sh` | Install, key refresh, completion and uninstall in a throwaway container (run in CI) |
 
 ## Supported distros
 
@@ -188,6 +189,7 @@ Every menu choice also has a flag, for scripting and headless use:
 ./jotta-setup.sh --sync ~/Jottacloud -y        # option 4
 ./jotta-setup.sh --backup /data/Documents -y   # option 5
 ./jotta-setup.sh --linger        # option 6
+./jotta-setup.sh --completion    # shell completion only (part of option 1)
 ./jotta-setup.sh --fix-perms /data -y          # option 7
 ./jotta-setup.sh --status        # option 8
 ./jotta-setup.sh --refresh-key   # option 9
