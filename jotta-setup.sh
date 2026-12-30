@@ -82,6 +82,29 @@ write_priv_file() {  # write_priv_file <path> — content on stdin, written as r
   priv tee "$path" >/dev/null
 }
 
+# Files and folders this script creates in the user's home must belong to
+# the user, also when the script runs under sudo.
+own_by_user() {  # own_by_user <path>...
+  [[ $EUID -eq 0 && "$INVOKING_USER" != "root" ]] || return 0
+  chown "$INVOKING_USER:" "$@"
+}
+
+make_user_dir() {  # make_user_dir <dir> — like mkdir -p, owned by the user
+  local dir="$1"
+  [[ -d "$dir" ]] && return 0
+  make_user_dir "$(dirname "$dir")"
+  mkdir "$dir"
+  own_by_user "$dir"
+}
+
+make_user_file() {  # make_user_file <file> — create it empty if missing
+  local file="$1"
+  [[ -e "$file" ]] && return 0
+  make_user_dir "$(dirname "$file")"
+  : > "$file"
+  own_by_user "$file"
+}
+
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || { err "Required command not found: $1"; exit 1; }
 }
@@ -524,6 +547,79 @@ enable_boot_start() {
   echo "    See: https://wiki.archlinux.org/title/systemd/User#Automatic_start-up_of_systemd_user_instances"
 }
 
+# ---------------------------------------------------------------------------
+# Old generated completion blocks
+# Earlier versions appended the whole output of 'jotta-cli completion' to the
+# rc file. These helpers are identical in jotta-setup.sh and jotta-uninstall.sh.
+# ---------------------------------------------------------------------------
+STRIPPED_BLOCKS=0
+
+# Print <file> without any exact, contiguous copy of the lines in <blockfile>.
+# Sets STRIPPED_BLOCKS to the number of copies left out.
+strip_block() {  # strip_block <file> <blockfile>
+  local file="$1" blockfile="$2" i=0 j n m
+  local -a lines block
+  STRIPPED_BLOCKS=0
+  mapfile -t lines < "$file"
+  mapfile -t block < "$blockfile"
+  n=${#lines[@]}
+  m=${#block[@]}
+  while (( i < n )); do
+    if (( m > 0 && i + m <= n )) && [[ "${lines[i]}" == "${block[0]}" ]]; then
+      j=1
+      while (( j < m )) && [[ "${lines[i+j]}" == "${block[j]}" ]]; do j=$((j+1)); done
+      if (( j == m )); then
+        i=$((i+m))
+        STRIPPED_BLOCKS=$((STRIPPED_BLOCKS+1))
+        continue
+      fi
+    fi
+    printf '%s\n' "${lines[i]}"
+    i=$((i+1))
+  done
+}
+
+# First line of the script that 'jotta-cli completion <shell>' generates.
+legacy_completion_pattern() {  # legacy_completion_pattern <shell>
+  case "$1" in
+    bash) echo '^# bash completion( V2)? for jotta-cli' ;;
+    zsh)  echo '^#compdef jotta-cli' ;;
+    fish) echo '^# fish completion for jotta-cli' ;;
+    *)    return 1 ;;
+  esac
+}
+
+has_legacy_completion() {  # has_legacy_completion <shell> <rcfile>
+  local pattern
+  pattern="$(legacy_completion_pattern "$1")" || return 1
+  grep -qE -- "$pattern" "$2" 2>/dev/null
+}
+
+# Remove old generated completion blocks from <rcfile>, in place. Only exact
+# copies of what the installed jotta-cli generates are removed; anything else
+# is left alone and reported, so no unrelated line is ever deleted.
+strip_legacy_completion() {  # strip_legacy_completion <shell> <rcfile>
+  local shell="$1" rcfile="$2" blockfile tmp
+  STRIPPED_BLOCKS=0
+  has_legacy_completion "$shell" "$rcfile" || return 0
+  blockfile="$(mktemp)"
+  tmp="$(mktemp)"
+  if is_installed; then
+    jotta-cli completion "$shell" > "$blockfile" 2>/dev/null || : > "$blockfile"
+  fi
+  strip_block "$rcfile" "$blockfile" > "$tmp"
+  if (( STRIPPED_BLOCKS > 0 )); then
+    # Writing into the existing file keeps its owner and permissions.
+    cat "$tmp" > "$rcfile"
+    log "Removed $STRIPPED_BLOCKS old generated completion block(s) from $rcfile"
+  fi
+  rm -f "$blockfile" "$tmp"
+  if has_legacy_completion "$shell" "$rcfile"; then
+    warn "An old generated completion block is still in $rcfile."
+    warn "It does not match what this jotta-cli version generates; remove it by hand."
+  fi
+}
+
 enable_shell_completion() {
   # One marked line that loads the completion at shell start-up. It contains
   # "jotta-cli completion", which is what jotta-uninstall.sh removes.
@@ -544,11 +640,16 @@ enable_shell_completion() {
     return 0
   fi
   if ! is_installed; then err "jotta-cli not installed."; return 1; fi
+  if has_legacy_completion "$shell" "$rcfile"; then
+    cp -p "$rcfile" "$rcfile.jotta-setup.bak"
+    log "Replacing the old generated completion (backup: $rcfile.jotta-setup.bak)"
+    strip_legacy_completion "$shell" "$rcfile"
+  fi
   if grep -qF "$marker" "$rcfile" 2>/dev/null; then
     log "Completion already set up in $rcfile."
     return 0
   fi
-  mkdir -p "$(dirname "$rcfile")"
+  make_user_file "$rcfile"
   printf '%s\n' "$line" >> "$rcfile"
   log "Completion added to $rcfile (takes effect in new shells)."
 }
@@ -726,7 +827,7 @@ add_filemanager_bookmark() {
     return 0
   fi
   if ! grep -qF "file://$path" "$bookmarks" 2>/dev/null; then
-    mkdir -p "$(dirname "$bookmarks")"
+    make_user_file "$bookmarks"
     echo "file://$path $name" >> "$bookmarks"
     log "Added file-manager bookmark: $name (GTK-based file managers)"
   fi
@@ -766,6 +867,7 @@ Usage:
   $PROGNAME --sync ROOT     set up the sync folder at ROOT and start sync
   $PROGNAME --backup DIR    add DIR to continuous backup
   $PROGNAME --linger        enable jottad start at boot (systemd lingering)
+  $PROGNAME --completion    set up shell completion for jotta-cli
   $PROGNAME --fix-perms DIR fix group permissions for jottad on DIR
   $PROGNAME --status        show status, logs and recent sync activity
   $PROGNAME --uninstall     remove the package and (optionally) repo config
@@ -815,6 +917,7 @@ main() {
     --sync)          setup_sync_folder ;;
     --backup)        add_backup_folder ;;
     --linger)        enable_boot_start ;;
+    --completion)    enable_shell_completion ;;
     --fix-perms)     fix_permissions "" ;;
     --status)        show_status ;;
     --uninstall)     uninstall_cli ;;

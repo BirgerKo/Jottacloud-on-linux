@@ -147,10 +147,83 @@ do_logout() {
 }
 
 # ---------------------------------------------------------------------------
+# Old generated completion blocks
+# Earlier versions appended the whole output of 'jotta-cli completion' to the
+# rc file. These helpers are identical in jotta-setup.sh and jotta-uninstall.sh.
+# ---------------------------------------------------------------------------
+STRIPPED_BLOCKS=0
+
+# Print <file> without any exact, contiguous copy of the lines in <blockfile>.
+# Sets STRIPPED_BLOCKS to the number of copies left out.
+strip_block() {  # strip_block <file> <blockfile>
+  local file="$1" blockfile="$2" i=0 j n m
+  local -a lines block
+  STRIPPED_BLOCKS=0
+  mapfile -t lines < "$file"
+  mapfile -t block < "$blockfile"
+  n=${#lines[@]}
+  m=${#block[@]}
+  while (( i < n )); do
+    if (( m > 0 && i + m <= n )) && [[ "${lines[i]}" == "${block[0]}" ]]; then
+      j=1
+      while (( j < m )) && [[ "${lines[i+j]}" == "${block[j]}" ]]; do j=$((j+1)); done
+      if (( j == m )); then
+        i=$((i+m))
+        STRIPPED_BLOCKS=$((STRIPPED_BLOCKS+1))
+        continue
+      fi
+    fi
+    printf '%s\n' "${lines[i]}"
+    i=$((i+1))
+  done
+}
+
+# First line of the script that 'jotta-cli completion <shell>' generates.
+legacy_completion_pattern() {  # legacy_completion_pattern <shell>
+  case "$1" in
+    bash) echo '^# bash completion( V2)? for jotta-cli' ;;
+    zsh)  echo '^#compdef jotta-cli' ;;
+    fish) echo '^# fish completion for jotta-cli' ;;
+    *)    return 1 ;;
+  esac
+}
+
+has_legacy_completion() {  # has_legacy_completion <shell> <rcfile>
+  local pattern
+  pattern="$(legacy_completion_pattern "$1")" || return 1
+  grep -qE -- "$pattern" "$2" 2>/dev/null
+}
+
+# Remove old generated completion blocks from <rcfile>, in place. Only exact
+# copies of what the installed jotta-cli generates are removed; anything else
+# is left alone and reported, so no unrelated line is ever deleted.
+strip_legacy_completion() {  # strip_legacy_completion <shell> <rcfile>
+  local shell="$1" rcfile="$2" blockfile tmp
+  STRIPPED_BLOCKS=0
+  has_legacy_completion "$shell" "$rcfile" || return 0
+  blockfile="$(mktemp)"
+  tmp="$(mktemp)"
+  if is_installed; then
+    jotta-cli completion "$shell" > "$blockfile" 2>/dev/null || : > "$blockfile"
+  fi
+  strip_block "$rcfile" "$blockfile" > "$tmp"
+  if (( STRIPPED_BLOCKS > 0 )); then
+    # Writing into the existing file keeps its owner and permissions.
+    cat "$tmp" > "$rcfile"
+    log "Removed $STRIPPED_BLOCKS old generated completion block(s) from $rcfile"
+  fi
+  rm -f "$blockfile" "$tmp"
+  if has_legacy_completion "$shell" "$rcfile"; then
+    warn "An old generated completion block is still in $rcfile."
+    warn "It does not match what this jotta-cli version generates; remove it by hand."
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Step 4: remove shell completion lines
 # ---------------------------------------------------------------------------
 remove_completion() {
-  local rcfile shell
+  local rcfile shell has_line=0 has_legacy=0
   shell="$(basename "${SHELL:-/bin/bash}")"
   case "$shell" in
     bash) rcfile="$USER_HOME/.bashrc" ;;
@@ -158,18 +231,20 @@ remove_completion() {
     fish) rcfile="$USER_HOME/.config/fish/config.fish" ;;
     *)  warn "Unknown shell '$shell'; check rc files manually for completion lines"; return 0 ;;
   esac
-  if [[ ! -f "$rcfile" ]]; then return 0; fi
-  if grep -q "jotta-cli completion" "$rcfile" 2>/dev/null; then
-    if confirm "Remove jotta-cli shell completion from $rcfile?"; then
-      if [[ $DRY_RUN -eq 1 ]]; then
-        printf '\033[1;36m[DRY-RUN]\033[0m sed -i /jotta-cli completion/d %s (backup kept)\n' "$rcfile"
-      else
-        cp "$rcfile" "$rcfile.jotta-uninstall.bak"
-        sed -i '/jotta-cli completion/d' "$rcfile"
-        log "Removed completion lines (backup: $rcfile.jotta-uninstall.bak)"
-      fi
-    fi
+  [[ -f "$rcfile" ]] || return 0
+  grep -q "jotta-cli completion" "$rcfile" 2>/dev/null && has_line=1
+  has_legacy_completion "$shell" "$rcfile" && has_legacy=1
+  [[ $has_line -eq 1 || $has_legacy -eq 1 ]] || return 0
+  confirm "Remove jotta-cli shell completion from $rcfile?" || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '\033[1;36m[DRY-RUN]\033[0m remove jotta-cli completion from %s (backup kept)\n' "$rcfile"
+    return 0
   fi
+  # cp -p and in-place edits keep the file's owner, also under sudo.
+  cp -p "$rcfile" "$rcfile.jotta-uninstall.bak"
+  strip_legacy_completion "$shell" "$rcfile"
+  sed -i '/jotta-cli completion/d' "$rcfile"
+  log "Removed completion (backup: $rcfile.jotta-uninstall.bak)"
 }
 
 # ---------------------------------------------------------------------------
